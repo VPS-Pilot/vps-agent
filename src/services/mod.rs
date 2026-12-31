@@ -40,12 +40,24 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
             let svc_name = svc_entry.file_name().to_string_lossy().to_string();
 
             if let Some(meta) = read_meta(&svc_path) {
-                let status = container_status(&meta.container_name);
+                let raw_status = container_status(&meta.container_name);
+                let status = if !meta.last_error.is_empty() && raw_status != "running" {
+                    "failed".to_string()
+                } else if raw_status == "stopped" && meta.active_slot.is_empty() {
+                    "incomplete".to_string()
+                } else {
+                    raw_status
+                };
                 out.push(ServiceSummary {
                     project: proj_name.clone(),
                     service: svc_name,
                     compose_path: svc_path.join("meta.json").display().to_string(),
                     status,
+                    kind: meta.kind,
+                    image: meta.image,
+                    cpu_limit: meta.cpu_limit,
+                    ram_limit_mb: meta.ram_limit_mb,
+                    last_error: meta.last_error,
                 });
                 continue;
             }
@@ -58,6 +70,11 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     service: svc_name,
                     compose_path: compose_file.display().to_string(),
                     status,
+                    kind: "app".to_string(),
+                    image: String::new(),
+                    cpu_limit: 0.0,
+                    ram_limit_mb: 0.0,
+                    last_error: String::new(),
                 });
             }
         }
@@ -88,6 +105,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             health_path: default_health_path(),
             active_slot: String::new(),
             previous_image: String::new(),
+            last_error: String::new(),
         };
         if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
@@ -120,7 +138,16 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             project: req.project.clone(),
             service: req.service.clone(),
             compose_path: dir.join("meta.json").display().to_string(),
-            status,
+            status: if !req.start && status == "stopped" {
+                "incomplete".to_string()
+            } else {
+                status
+            },
+            kind: meta.kind,
+            image: meta.image,
+            cpu_limit: meta.cpu_limit,
+            ram_limit_mb: meta.ram_limit_mb,
+            last_error: String::new(),
         });
     }
 
@@ -172,6 +199,11 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         service: req.service.clone(),
         compose_path: compose_file.display().to_string(),
         status,
+        kind: "app".to_string(),
+        image: String::new(),
+        cpu_limit: 0.0,
+        ram_limit_mb: 0.0,
+        last_error: String::new(),
     })
 }
 

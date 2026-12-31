@@ -26,6 +26,8 @@ pub struct ServiceMeta {
     pub active_slot: String, // "" | "blue" | "green"
     #[serde(default)]
     pub previous_image: String,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 pub fn default_health_path() -> String {
@@ -63,6 +65,16 @@ pub struct ServiceSummary {
     pub service: String,
     pub compose_path: String,
     pub status: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

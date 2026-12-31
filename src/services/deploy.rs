@@ -65,18 +65,29 @@ pub fn deploy_service(
 
     // Pull image using ephemeral credentials inside isolated DOCKER_CONFIG.
     if !req.registry_user.trim().is_empty() && !req.registry_token.trim().is_empty() {
-        run_docker_with_stdin(
+        if let Err(err) = run_docker_with_stdin(
             &["login", "ghcr.io", "-u", req.registry_user.trim(), "--password-stdin"],
             req.registry_token.trim(),
             Duration::from_secs(30),
-        )
-        .map_err(|err| format!("GHCR login failed: {err}"))?;
+        ) {
+            let msg = format!("GHCR login failed: {err}");
+            meta.last_error = msg.clone();
+            let _ = write_meta(&dir, &meta);
+            return Err(msg);
+        }
         let pull_res = run_docker_with_timeout(&["pull", new_image], Duration::from_secs(180));
         let _ = run_docker_with_timeout(&["logout", "ghcr.io"], Duration::from_secs(15));
-        pull_res.map_err(|e| format!("Failed to pull '{new_image}': {e}"))?;
-    } else {
-        run_docker_with_timeout(&["pull", new_image], Duration::from_secs(180))
-            .map_err(|e| format!("Failed to pull '{new_image}': {e}"))?;
+        if let Err(e) = pull_res {
+            let msg = format!("Failed to pull '{new_image}': {e}");
+            meta.last_error = msg.clone();
+            let _ = write_meta(&dir, &meta);
+            return Err(msg);
+        }
+    } else if let Err(e) = run_docker_with_timeout(&["pull", new_image], Duration::from_secs(180)) {
+        let msg = format!("Failed to pull '{new_image}': {e}");
+        meta.last_error = msg.clone();
+        let _ = write_meta(&dir, &meta);
+        return Err(msg);
     }
 
     let old_slot = meta.active_slot.clone();
@@ -139,9 +150,12 @@ pub fn deploy_service(
             )
             .unwrap_or_default();
             let _ = run_docker_with_timeout(&["rm", "-f", &standby_container], Duration::from_secs(20));
-            return Err(format!(
+            let msg = format!(
                 "Deploy aborted — standby '{standby_container}' exited ({status}). Active container untouched.\n{crash_logs}"
-            ));
+            );
+            meta.last_error = msg.clone();
+            let _ = write_meta(&dir, &meta);
+            return Err(msg);
         }
 
         if meta.container_port > 0 {
@@ -177,9 +191,12 @@ pub fn deploy_service(
         )
         .unwrap_or_default();
         let _ = run_docker_with_timeout(&["rm", "-f", &standby_container], Duration::from_secs(20));
-        return Err(format!(
+        let msg = format!(
             "Deploy aborted — health check timed out after 30s on '{health_path}'. Active container untouched.\n{crash_logs}"
-        ));
+        );
+        meta.last_error = msg.clone();
+        let _ = write_meta(&dir, &meta);
+        return Err(msg);
     }
 
     // Drain old container for 3s, then swap metadata and remove old slot.
@@ -189,6 +206,7 @@ pub fn deploy_service(
     meta.active_slot = new_slot.to_string();
     meta.health_path = health_path;
     meta.container_name = standby_container.clone();
+    meta.last_error.clear();
     write_meta(&dir, &meta)?;
 
     if old_container != standby_container {
