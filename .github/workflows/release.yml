@@ -1,0 +1,57 @@
+name: Build & Sign vps-agent
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "vps-agent.service"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write       # Allows publishing to GitHub Releases
+  id-token: write       # Allows keyless OIDC identity for signing
+  attestations: write   # Allows attaching cryptographic build attestation
+
+jobs:
+  build-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust & musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl C compiler
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compile static Linux release binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Package & checksum
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/vps-agent vps-agent-linux-amd64
+          sha256sum vps-agent-linux-amd64 > vps-agent-linux-amd64.sha256
+
+      - name: Sign binary with GitHub Artifact Attestation (Keyless Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "vps-agent-linux-amd64"
+
+      - name: Publish rolling "latest" release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Build
+          make_latest: true
+          files: |
+            vps-agent-linux-amd64
+            vps-agent-linux-amd64.sha256
+            vps-agent.service
