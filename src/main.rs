@@ -15,8 +15,9 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::auth::is_authorized;
 use crate::config::{default_config_path, load_config};
 use crate::services::{
-    create_service, delete_service, list_services, service_logs, start_service, stop_service,
-    sync_service_env, CreateServiceRequest, SyncEnvRequest,
+    create_service, delete_service, deploy_service, list_services, rollback_service, service_logs,
+    start_service, stop_service, sync_service_env, CreateServiceRequest, DeployRequest,
+    SyncEnvRequest,
 };
 use crate::system::{collect_system_info, read_uptime_secs};
 
@@ -199,6 +200,58 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
             match sync_service_env(&cfg.apps_dir, project, service, &payload) {
                 Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
                 Err(err) => respond_json(request, 400, &json!({ "error": err })),
+            }
+        }
+        (Method::Post, ["services", project, service, "deploy"]) => {
+            const MAX_BODY_BYTES: usize = 256 * 1024;
+            let mut buf = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                return;
+            }
+            if buf.len() > MAX_BODY_BYTES {
+                respond_json(
+                    request,
+                    413,
+                    &json!({ "error": "Payload too large (max 256 KB)" }),
+                );
+                return;
+            }
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid UTF-8 body: {err}") }),
+                    );
+                    return;
+                }
+            };
+            let payload: DeployRequest = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid JSON: {err}") }),
+                    );
+                    return;
+                }
+            };
+            match deploy_service(&cfg.apps_dir, project, service, &payload) {
+                Ok(res) => respond_json(request, 200, &res),
+                Err(err) => respond_json(request, 500, &json!({ "error": err })),
+            }
+        }
+        (Method::Post, ["services", project, service, "rollback"]) => {
+            match rollback_service(&cfg.apps_dir, project, service) {
+                Ok(res) => respond_json(request, 200, &res),
+                Err(err) => respond_json(request, 500, &json!({ "error": err })),
             }
         }
         (Method::Post, ["services", project, service, "start"]) => {

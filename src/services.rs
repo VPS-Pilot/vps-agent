@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -28,6 +29,29 @@ pub struct ServiceMeta {
     pub container_port: u16,
     #[serde(default = "default_network")]
     pub network: String,
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+    #[serde(default)]
+    pub active_slot: String, // "" | "blue" | "green"
+    #[serde(default)]
+    pub previous_image: String,
+}
+
+fn default_health_path() -> String {
+    "/health".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeployRequest {
+    pub image: String,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub registry_user: String,
+    #[serde(default)]
+    pub registry_token: String,
+    #[serde(default)]
+    pub health_path: String,
 }
 
 fn default_kind() -> String {
@@ -302,6 +326,9 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             host_port: req.host_port,
             container_port: req.container_port,
             network: INTERNAL_NETWORK.to_string(),
+            health_path: default_health_path(),
+            active_slot: String::new(),
+            previous_image: String::new(),
         };
         if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
@@ -403,6 +430,287 @@ pub fn sync_service_env(
     })?;
     run_managed_container(&meta, &req.env_vars)?;
     Ok(format!("Synced {} env var(s) and restarted '{}'.", req.env_vars.len(), meta.container_name))
+}
+
+fn run_docker_with_stdin(args: &[&str], stdin_data: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to execute docker: {e}"))?;
+
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(stdin_data.as_bytes());
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || match stdout_pipe {
+        Some(out) => drain_capped(out, 1024 * 1024),
+        None => Vec::new(),
+    });
+    let stderr_thread = thread::spawn(move || match stderr_pipe {
+        Some(err) => drain_capped(err, 1024 * 1024),
+        None => Vec::new(),
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("docker timed out after {}s", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed while waiting for docker: {e}"));
+            }
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default())
+        .trim()
+        .to_string();
+    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default())
+        .trim()
+        .to_string();
+    if !status.success() {
+        return Err(if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(if stdout.is_empty() { stderr } else { stdout })
+}
+
+fn http_health_ok(ip: &str, port: u16, path: &str) -> bool {
+    let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let req = format!("GET {req_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .map(|code| (200..400).contains(&code))
+        .unwrap_or(false)
+}
+
+/// Zero-downtime Blue/Green deploy:
+/// 1. Temporarily logs into ghcr.io (if credentials provided via stdin), pulls new image, logs out.
+/// 2. Inherits active `Env` in RAM from the currently running container.
+/// 3. Starts standby slot without touching the live container.
+/// 4. Health-checks for up to 30s; rolls back & returns crash logs on failure.
+/// 5. Drains old container for 3s, updates `meta.json`, prunes dangling images.
+pub fn deploy_service(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+    req: &DeployRequest,
+) -> Result<serde_json::Value, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let mut meta = read_meta(&dir).ok_or_else(|| {
+        format!("Service '{project}/{service}' not found (register it in DevPanel first).")
+    })?;
+
+    let new_image = req.image.trim();
+    if new_image.is_empty() || new_image.starts_with('-') {
+        return Err(format!("Invalid image reference: '{new_image}'"));
+    }
+
+    // Pull image using ephemeral credentials (never persisted on the VPS).
+    if !req.registry_user.trim().is_empty() && !req.registry_token.trim().is_empty() {
+        let login_res = run_docker_with_stdin(
+            &["login", "ghcr.io", "-u", req.registry_user.trim(), "--password-stdin"],
+            req.registry_token.trim(),
+            Duration::from_secs(30),
+        );
+        if let Err(err) = login_res {
+            return Err(format!("GHCR login failed: {err}"));
+        }
+        let pull_res = run_docker_with_timeout(&["pull", new_image], Duration::from_secs(180));
+        let _ = run_docker_with_timeout(&["logout", "ghcr.io"], Duration::from_secs(15));
+        pull_res.map_err(|e| format!("Failed to pull '{new_image}': {e}"))?;
+    } else {
+        run_docker_with_timeout(&["pull", new_image], Duration::from_secs(180))
+            .map_err(|e| format!("Failed to pull '{new_image}': {e}"))?;
+    }
+
+    let old_slot = meta.active_slot.clone();
+    let new_slot = if old_slot == "blue" { "green" } else { "blue" };
+    let old_container = meta.container_name.clone();
+    let standby_container = format!("dp-{project}-{service}-{new_slot}");
+
+    // Carry over active Env in RAM so auto-deploys never lose secrets when laptop is closed.
+    let inherited_env = inspect_container_env(&old_container).unwrap_or_default();
+    let health_path = if !req.health_path.trim().is_empty() {
+        req.health_path.trim().to_string()
+    } else if !meta.health_path.trim().is_empty() {
+        meta.health_path.clone()
+    } else {
+        "/health".to_string()
+    };
+
+    ensure_network(&meta.network)?;
+    let _ = run_docker_with_timeout(&["rm", "-f", &standby_container], Duration::from_secs(20));
+
+    let env_file = TempEnvFile::create(&inherited_env)?;
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        standby_container.clone(),
+        "--restart".to_string(),
+        "unless-stopped".to_string(),
+        "--network".to_string(),
+        meta.network.clone(),
+    ];
+    if meta.cpu_limit > 0.0 {
+        args.push("--cpus".to_string());
+        args.push(format!("{:.2}", meta.cpu_limit));
+    }
+    if meta.ram_limit_mb >= 16.0 {
+        args.push("--memory".to_string());
+        args.push(format!("{}m", meta.ram_limit_mb.round() as u64));
+    }
+    if !inherited_env.is_empty() {
+        args.push("--env-file".to_string());
+        args.push(env_file.path.to_string_lossy().to_string());
+    }
+    args.push(new_image.to_string());
+
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run_docker_with_timeout(&arg_refs, Duration::from_secs(60))
+        .map_err(|e| format!("Failed to start standby container '{standby_container}': {e}"))?;
+
+    // Health check loop (up to 30 seconds).
+    let mut healthy = false;
+    let mut stable_ticks = 0u8;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let status = container_status(&standby_container);
+        if status != "running" {
+            let crash_logs = run_docker_with_timeout(
+                &["logs", "--tail", "50", &standby_container],
+                Duration::from_secs(10),
+            )
+            .unwrap_or_default();
+            let _ = run_docker_with_timeout(&["rm", "-f", &standby_container], Duration::from_secs(20));
+            return Err(format!(
+                "Deploy aborted — standby '{standby_container}' exited ({status}). Active container untouched.\n{crash_logs}"
+            ));
+        }
+
+        if meta.container_port > 0 {
+            let ip = run_docker_with_timeout(
+                &[
+                    "inspect",
+                    "--format",
+                    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                    &standby_container,
+                ],
+                Duration::from_secs(10),
+            )
+            .unwrap_or_default();
+            let ip = ip.trim();
+            if !ip.is_empty() && http_health_ok(ip, meta.container_port, &health_path) {
+                healthy = true;
+                break;
+            }
+        } else {
+            stable_ticks += 1;
+            if stable_ticks >= 3 {
+                healthy = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    if !healthy {
+        let crash_logs = run_docker_with_timeout(
+            &["logs", "--tail", "50", &standby_container],
+            Duration::from_secs(10),
+        )
+        .unwrap_or_default();
+        let _ = run_docker_with_timeout(&["rm", "-f", &standby_container], Duration::from_secs(20));
+        return Err(format!(
+            "Deploy aborted — health check timed out after 30s on '{health_path}'. Active container untouched.\n{crash_logs}"
+        ));
+    }
+
+    // Drain old container for 3s, then swap metadata and remove old slot.
+    let previous_image = meta.image.clone();
+    meta.previous_image = previous_image.clone();
+    meta.image = new_image.to_string();
+    meta.active_slot = new_slot.to_string();
+    meta.health_path = health_path;
+    meta.container_name = standby_container.clone();
+    write_meta(&dir, &meta)?;
+
+    if old_container != standby_container {
+        thread::sleep(Duration::from_secs(3));
+        let _ = run_docker_with_timeout(&["rm", "-f", &old_container], Duration::from_secs(30));
+    }
+    let _ = run_docker_with_timeout(&["image", "prune", "-f"], Duration::from_secs(30));
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "slot": new_slot,
+        "container": standby_container,
+        "image": new_image,
+        "previous_image": previous_image,
+        "commit": req.commit,
+    }))
+}
+
+pub fn rollback_service(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+) -> Result<serde_json::Value, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let meta = read_meta(&dir).ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+    if meta.previous_image.trim().is_empty() {
+        return Err("No previous image recorded to roll back to.".to_string());
+    }
+    deploy_service(
+        apps_dir,
+        project,
+        service,
+        &DeployRequest {
+            image: meta.previous_image,
+            commit: "rollback".to_string(),
+            registry_user: String::new(),
+            registry_token: String::new(),
+            health_path: meta.health_path,
+        },
+    )
 }
 
 pub fn start_service(apps_dir: &str, project: &str, service: &str) -> Result<String, String> {
