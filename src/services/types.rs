@@ -1,0 +1,101 @@
+use serde::{Deserialize, Serialize};
+
+pub const INTERNAL_NETWORK: &str = "devpanel-internal";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceMeta {
+    pub project: String,
+    pub service: String,
+    #[serde(default = "default_kind")]
+    pub kind: String, // "app" | "database"
+    pub image: String,
+    pub container_name: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub host_port: u16,
+    #[serde(default)]
+    pub container_port: u16,
+    #[serde(default = "default_network")]
+    pub network: String,
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+    #[serde(default)]
+    pub active_slot: String, // "" | "blue" | "green"
+    #[serde(default)]
+    pub previous_image: String,
+}
+
+pub fn default_health_path() -> String {
+    "/health".to_string()
+}
+
+fn default_kind() -> String {
+    "app".to_string()
+}
+
+fn default_network() -> String {
+    INTERNAL_NETWORK.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeployRequest {
+    pub image: String,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub registry_user: String,
+    #[serde(default)]
+    pub registry_token: String,
+    #[serde(default)]
+    pub health_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceSummary {
+    pub project: String,
+    pub service: String,
+    pub compose_path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateServiceRequest {
+    pub project: String,
+    pub service: String,
+    /// Direct container runner mode (preferred: zero plaintext .env on /opt/apps/).
+    #[serde(default)]
+    pub image: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub host_port: u16,
+    #[serde(default)]
+    pub container_port: u16,
+    /// In-memory `KEY=VALUE` environment variables (injected via PrivateTmp file, deleted immediately).
+    #[serde(default)]
+    pub env_vars: Vec<String>,
+    /// Legacy Docker Compose mode (used if `image` is empty).
+    #[serde(default)]
+    pub compose_yaml: String,
+    #[serde(default)]
+    pub env_content: String,
+    #[serde(default = "default_true")]
+    pub start: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncEnvRequest {
+    #[serde(default)]
+    pub env_vars: Vec<String>,
+}
