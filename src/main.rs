@@ -4,6 +4,9 @@ mod services;
 mod system;
 
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
 
 use serde::Serialize;
 use serde_json::json;
@@ -18,11 +21,12 @@ use crate::services::{
 use crate::system::{collect_system_info, read_uptime_secs};
 
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 fn main() {
     let cfg_path = default_config_path();
     let cfg = match load_config(&cfg_path) {
-        Ok(c) => c,
+        Ok(c) => Arc::new(c),
         Err(err) => {
             eprintln!("[vps-agent] {err}");
             std::process::exit(1);
@@ -42,112 +46,142 @@ fn main() {
         cfg.bind_addr, cfg.apps_dir
     );
 
-    for mut request in server.incoming_requests() {
-        let auth_header = request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Authorization"))
-            .map(|h| h.value.as_str().to_string());
+    let in_flight = Arc::new(AtomicUsize::new(0));
 
-        if !is_authorized(auth_header.as_deref(), &cfg.token) {
-            respond_json(request, 401, &json!({ "error": "Unauthorized" }));
+    for request in server.incoming_requests() {
+        let prev = in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_REQUESTS {
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+            respond_json(
+                request,
+                503,
+                &json!({ "error": "Server busy — try again shortly" }),
+            );
             continue;
         }
 
-        let method = request.method().clone();
-        let raw_url = request.url().to_string();
-        let (path, query) = match raw_url.split_once('?') {
-            Some((p, q)) => (p, q),
-            None => (raw_url.as_str(), ""),
-        };
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let cfg = Arc::clone(&cfg);
+        let in_flight_done = Arc::clone(&in_flight);
+        thread::spawn(move || {
+            handle_request(request, &cfg);
+            in_flight_done.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+}
 
-        match (method, segments.as_slice()) {
-            (Method::Get, ["health"]) => {
+fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
+    let auth_header = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .map(|h| h.value.as_str().to_string());
+
+    if !is_authorized(auth_header.as_deref(), &cfg.token) {
+        respond_json(request, 401, &json!({ "error": "Unauthorized" }));
+        return;
+    }
+
+    let method = request.method().clone();
+    let raw_url = request.url().to_string();
+    let (path, query) = match raw_url.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_url.as_str(), ""),
+    };
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method, segments.as_slice()) {
+        (Method::Get, ["health"]) => {
+            respond_json(
+                request,
+                200,
+                &json!({
+                    "ok": true,
+                    "agent_version": AGENT_VERSION,
+                    "uptime_secs": read_uptime_secs(),
+                }),
+            );
+        }
+        (Method::Get, ["system", "info"]) => {
+            let info = collect_system_info();
+            respond_json(request, 200, &info);
+        }
+        (Method::Get, ["services"]) => match list_services(&cfg.apps_dir) {
+            Ok(list) => respond_json(request, 200, &json!({ "services": list })),
+            Err(err) => respond_json(request, 500, &json!({ "error": err })),
+        },
+        (Method::Post, ["services"]) => {
+            const MAX_BODY_BYTES: usize = 256 * 1024;
+            let mut buf = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                return;
+            }
+            if buf.len() > MAX_BODY_BYTES {
                 respond_json(
                     request,
-                    200,
-                    &json!({
-                        "ok": true,
-                        "agent_version": AGENT_VERSION,
-                        "uptime_secs": read_uptime_secs(),
-                    }),
+                    413,
+                    &json!({ "error": "Payload too large (max 256 KB)" }),
                 );
+                return;
             }
-            (Method::Get, ["system", "info"]) => {
-                let info = collect_system_info();
-                respond_json(request, 200, &info);
-            }
-            (Method::Get, ["services"]) => match list_services(&cfg.apps_dir) {
-                Ok(list) => respond_json(request, 200, &json!({ "services": list })),
-                Err(err) => respond_json(request, 500, &json!({ "error": err })),
-            },
-            (Method::Post, ["services"]) => {
-                const MAX_BODY_BYTES: usize = 256 * 1024;
-                let mut buf = Vec::new();
-                if let Err(err) = request
-                    .as_reader()
-                    .take((MAX_BODY_BYTES + 1) as u64)
-                    .read_to_end(&mut buf)
-                {
-                    respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
-                    continue;
-                }
-                if buf.len() > MAX_BODY_BYTES {
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) => {
                     respond_json(
                         request,
-                        413,
-                        &json!({ "error": "Payload too large (max 256 KB)" }),
+                        400,
+                        &json!({ "error": format!("Invalid UTF-8 body: {err}") }),
                     );
-                    continue;
+                    return;
                 }
-                let body = match String::from_utf8(buf) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        respond_json(request, 400, &json!({ "error": format!("Invalid UTF-8 body: {err}") }));
-                        continue;
-                    }
-                };
-                let payload: CreateServiceRequest = match serde_json::from_str(&body) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        respond_json(request, 400, &json!({ "error": format!("Invalid JSON: {err}") }));
-                        continue;
-                    }
-                };
-                match create_service(&cfg.apps_dir, &payload) {
-                    Ok(summary) => respond_json(request, 201, &summary),
-                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
+            };
+            let payload: CreateServiceRequest = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid JSON: {err}") }),
+                    );
+                    return;
                 }
+            };
+            match create_service(&cfg.apps_dir, &payload) {
+                Ok(summary) => respond_json(request, 201, &summary),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
-            (Method::Post, ["services", project, service, "start"]) => {
-                match start_service(&cfg.apps_dir, project, service) {
-                    Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
-                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
-                }
+        }
+        (Method::Post, ["services", project, service, "start"]) => {
+            match start_service(&cfg.apps_dir, project, service) {
+                Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
-            (Method::Post, ["services", project, service, "stop"]) => {
-                match stop_service(&cfg.apps_dir, project, service) {
-                    Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
-                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
-                }
+        }
+        (Method::Post, ["services", project, service, "stop"]) => {
+            match stop_service(&cfg.apps_dir, project, service) {
+                Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
-            (Method::Delete, ["services", project, service]) => {
-                match delete_service(&cfg.apps_dir, project, service) {
-                    Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
-                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
-                }
+        }
+        (Method::Delete, ["services", project, service]) => {
+            match delete_service(&cfg.apps_dir, project, service) {
+                Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
-            (Method::Get, ["services", project, service, "logs"]) => {
-                let tail = parse_query_usize(query, "tail").unwrap_or(200);
-                match service_logs(&cfg.apps_dir, project, service, tail) {
-                    Ok(logs) => respond_json(request, 200, &json!({ "logs": logs })),
-                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
-                }
+        }
+        (Method::Get, ["services", project, service, "logs"]) => {
+            let tail = parse_query_usize(query, "tail").unwrap_or(200);
+            match service_logs(&cfg.apps_dir, project, service, tail) {
+                Ok(logs) => respond_json(request, 200, &json!({ "logs": logs })),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
-            _ => {
-                respond_json(request, 404, &json!({ "error": "Not found" }));
-            }
+        }
+        _ => {
+            respond_json(request, 404, &json!({ "error": "Not found" }));
         }
     }
 }

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,15 +31,36 @@ pub fn default_config_path() -> PathBuf {
 }
 
 pub fn load_config(path: &Path) -> Result<AgentConfig, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "Refusing to load insecure config {} (mode {:04o}): run `chmod 0600 {}` so other users cannot read the Bearer token.",
+                    path.display(),
+                    mode,
+                    path.display()
+                ));
+            }
+        }
+    }
+
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read config at {}: {e}", path.display()))?;
     let cfg: AgentConfig = toml::from_str(&raw)
         .map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))?;
 
     let bind = cfg.bind_addr.trim();
-    if bind.starts_with("0.0.0.0:") || bind.starts_with("[::]:") || bind.starts_with("*:") {
+    let sock: SocketAddr = bind.parse().map_err(|_| {
+        format!(
+            "Invalid `bind_addr` '{bind}': must be a literal IP:port (e.g. 100.x.y.z:9100 or 127.0.0.1:9100)."
+        )
+    })?;
+    if sock.ip().is_unspecified() || sock.ip().is_multicast() {
         return Err(format!(
-            "Refusing to bind to wildcard address '{bind}'. Bind to the VPS Tailscale IP (e.g. 100.x.y.z:9100) or 127.0.0.1:9100."
+            "Refusing to bind to wildcard/multicast address '{bind}'. Bind to the VPS Tailscale IP (e.g. 100.x.y.z:9100) or 127.0.0.1:9100."
         ));
     }
 

@@ -1,10 +1,10 @@
-/// Constant-time string comparison to avoid timing leaks on Bearer tokens.
+/// Constant-time byte comparison to avoid timing leaks on Bearer tokens.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = *a.get(i).unwrap_or(&0) as usize;
+        let y = *b.get(i).unwrap_or(&0) as usize;
         diff |= x ^ y;
     }
     diff == 0

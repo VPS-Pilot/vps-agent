@@ -2,6 +2,7 @@
 Description=DevPanel vps-agent (Tailscale HTTP + Docker Compose)
 After=network-online.target docker.service tailscaled.service
 Wants=network-online.target docker.service tailscaled.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

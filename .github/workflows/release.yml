@@ -20,7 +20,7 @@ jobs:
   build-agent:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust & musl target
         uses: dtolnay/rust-toolchain@stable
@@ -41,12 +41,12 @@ jobs:
           sha256sum vps-agent-linux-amd64 > vps-agent-linux-amd64.sha256
 
       - name: Sign binary with GitHub Artifact Attestation (Keyless Sigstore)
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest@v4
         with:
           subject-path: "vps-agent-linux-amd64"
 
       - name: Publish rolling "latest" release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: latest
           name: Latest Build

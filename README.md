@@ -1,6 +1,6 @@
 # vps-agent
 
-A tiny, zero-trust Rust daemon for [DevPanel](https://github.com/your-org/devpanel) that runs natively under `systemd` on Linux VPS servers and manages standard Docker Compose stacks over Tailscale.
+A tiny, zero-trust Rust daemon for [DevPanel](https://github.com/VPS-Pilot) that runs natively under `systemd` on Linux VPS servers and manages standard Docker Compose stacks over Tailscale.
 
 ## Why a Native `systemd` Binary?
 
