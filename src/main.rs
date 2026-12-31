@@ -1,0 +1,173 @@
+mod auth;
+mod config;
+mod services;
+mod system;
+
+use std::io::Read;
+
+use serde::Serialize;
+use serde_json::json;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::auth::is_authorized;
+use crate::config::{default_config_path, load_config};
+use crate::services::{
+    create_service, delete_service, list_services, service_logs, start_service, stop_service,
+    CreateServiceRequest,
+};
+use crate::system::{collect_system_info, read_uptime_secs};
+
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() {
+    let cfg_path = default_config_path();
+    let cfg = match load_config(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[vps-agent] {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let server = match Server::http(&cfg.bind_addr) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[vps-agent] Failed to bind {}: {err}", cfg.bind_addr);
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "[vps-agent v{AGENT_VERSION}] listening on http://{} (apps_dir: {})",
+        cfg.bind_addr, cfg.apps_dir
+    );
+
+    for mut request in server.incoming_requests() {
+        let auth_header = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+            .map(|h| h.value.as_str().to_string());
+
+        if !is_authorized(auth_header.as_deref(), &cfg.token) {
+            respond_json(request, 401, &json!({ "error": "Unauthorized" }));
+            continue;
+        }
+
+        let method = request.method().clone();
+        let raw_url = request.url().to_string();
+        let (path, query) = match raw_url.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_url.as_str(), ""),
+        };
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+        match (method, segments.as_slice()) {
+            (Method::Get, ["health"]) => {
+                respond_json(
+                    request,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "agent_version": AGENT_VERSION,
+                        "uptime_secs": read_uptime_secs(),
+                    }),
+                );
+            }
+            (Method::Get, ["system", "info"]) => {
+                let info = collect_system_info();
+                respond_json(request, 200, &info);
+            }
+            (Method::Get, ["services"]) => match list_services(&cfg.apps_dir) {
+                Ok(list) => respond_json(request, 200, &json!({ "services": list })),
+                Err(err) => respond_json(request, 500, &json!({ "error": err })),
+            },
+            (Method::Post, ["services"]) => {
+                const MAX_BODY_BYTES: usize = 256 * 1024;
+                let mut buf = Vec::new();
+                if let Err(err) = request
+                    .as_reader()
+                    .take((MAX_BODY_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                {
+                    respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                    continue;
+                }
+                if buf.len() > MAX_BODY_BYTES {
+                    respond_json(
+                        request,
+                        413,
+                        &json!({ "error": "Payload too large (max 256 KB)" }),
+                    );
+                    continue;
+                }
+                let body = match String::from_utf8(buf) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        respond_json(request, 400, &json!({ "error": format!("Invalid UTF-8 body: {err}") }));
+                        continue;
+                    }
+                };
+                let payload: CreateServiceRequest = match serde_json::from_str(&body) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        respond_json(request, 400, &json!({ "error": format!("Invalid JSON: {err}") }));
+                        continue;
+                    }
+                };
+                match create_service(&cfg.apps_dir, &payload) {
+                    Ok(summary) => respond_json(request, 201, &summary),
+                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
+                }
+            }
+            (Method::Post, ["services", project, service, "start"]) => {
+                match start_service(&cfg.apps_dir, project, service) {
+                    Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
+                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
+                }
+            }
+            (Method::Post, ["services", project, service, "stop"]) => {
+                match stop_service(&cfg.apps_dir, project, service) {
+                    Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
+                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
+                }
+            }
+            (Method::Delete, ["services", project, service]) => {
+                match delete_service(&cfg.apps_dir, project, service) {
+                    Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
+                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
+                }
+            }
+            (Method::Get, ["services", project, service, "logs"]) => {
+                let tail = parse_query_usize(query, "tail").unwrap_or(200);
+                match service_logs(&cfg.apps_dir, project, service, tail) {
+                    Ok(logs) => respond_json(request, 200, &json!({ "logs": logs })),
+                    Err(err) => respond_json(request, 400, &json!({ "error": err })),
+                }
+            }
+            _ => {
+                respond_json(request, 404, &json!({ "error": "Not found" }));
+            }
+        }
+    }
+}
+
+fn parse_query_usize(query: &str, key: &str) -> Option<usize> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn respond_json<T: Serialize>(request: Request, status: u16, payload: &T) {
+    let body = serde_json::to_string(payload).unwrap_or_else(|_| "{\"error\":\"serialize\"}".to_string());
+    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+    let response = Response::from_string(body)
+        .with_status_code(StatusCode(status))
+        .with_header(header);
+    let _ = request.respond(response);
+}

@@ -1,0 +1,39 @@
+# Rust build artifacts
+/target/
+
+# Secrets & runtime configuration (keep config.example.toml)
+.env
+.env.*
+config.toml
+!config.example.toml
+
+# SSH keys & certificates
+*.key
+*.pem
+*.ppk
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+
+# Local databases / runtime state
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local logs & temp files
+*.log
+*.tmp

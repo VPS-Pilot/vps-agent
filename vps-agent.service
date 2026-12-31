@@ -1,0 +1,25 @@
+[Unit]
+Description=DevPanel vps-agent (Tailscale HTTP + Docker Compose)
+After=network-online.target docker.service tailscaled.service
+Wants=network-online.target docker.service tailscaled.service
+
+[Service]
+Type=simple
+User=deploy
+Group=deploy
+Environment=VPS_AGENT_CONFIG=/opt/vps-agent/config.toml
+ExecStart=/opt/vps-agent/vps-agent
+Restart=always
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/apps /opt/vps-agent
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

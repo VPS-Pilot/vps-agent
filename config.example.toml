@@ -1,0 +1,10 @@
+# Copy to /opt/vps-agent/config.toml on the VPS (or pass via VPS_AGENT_CONFIG env var)
+
+# Bind ONLY to the VPS Tailscale IP (never 0.0.0.0) in production
+bind_addr = "127.0.0.1:9100"
+
+# Replace with a strong random secret Bearer token
+token = "CHANGE_ME_TO_A_LONG_RANDOM_TOKEN"
+
+# Root directory where managed Docker Compose stacks live
+apps_dir = "/opt/apps"
