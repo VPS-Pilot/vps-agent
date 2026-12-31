@@ -4,9 +4,39 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::auth::is_valid_slug;
+
+pub const INTERNAL_NETWORK: &str = "devpanel-internal";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceMeta {
+    pub project: String,
+    pub service: String,
+    #[serde(default = "default_kind")]
+    pub kind: String, // "app" | "database"
+    pub image: String,
+    pub container_name: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub host_port: u16,
+    #[serde(default)]
+    pub container_port: u16,
+    #[serde(default = "default_network")]
+    pub network: String,
+}
+
+fn default_kind() -> String {
+    "app".to_string()
+}
+
+fn default_network() -> String {
+    INTERNAL_NETWORK.to_string()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceSummary {
@@ -20,11 +50,35 @@ pub struct ServiceSummary {
 pub struct CreateServiceRequest {
     pub project: String,
     pub service: String,
+    /// Direct container runner mode (preferred: zero plaintext .env on /opt/apps/).
+    #[serde(default)]
+    pub image: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub host_port: u16,
+    #[serde(default)]
+    pub container_port: u16,
+    /// In-memory `KEY=VALUE` environment variables (injected via PrivateTmp file, deleted immediately).
+    #[serde(default)]
+    pub env_vars: Vec<String>,
+    /// Legacy Docker Compose mode (used if `image` is empty).
+    #[serde(default)]
     pub compose_yaml: String,
     #[serde(default)]
     pub env_content: String,
     #[serde(default = "default_true")]
     pub start: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncEnvRequest {
+    #[serde(default)]
+    pub env_vars: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -39,6 +93,145 @@ fn stack_dir(apps_dir: &str, project: &str, service: &str) -> Result<PathBuf, St
         return Err(format!("Invalid service slug: '{service}'"));
     }
     Ok(Path::new(apps_dir).join(project).join(service))
+}
+
+fn container_name(project: &str, service: &str) -> String {
+    format!("dp-{project}-{service}")
+}
+
+fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+    fs::write(path, content).map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set 0600 on '{}': {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Ensures a temporary 0600 env file exists only for the duration of `docker run`
+/// inside systemd's `PrivateTmp=true` namespace, then deletes it on drop.
+struct TempEnvFile {
+    path: PathBuf,
+}
+
+impl TempEnvFile {
+    fn create(env_vars: &[String]) -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "devpanel_env_{}_{}.tmp",
+            std::process::id(),
+            nanos
+        ));
+        let mut content = String::new();
+        for pair in env_vars {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() || !trimmed.contains('=') {
+                continue;
+            }
+            // Strip CR/LF so one entry cannot inject extra env lines.
+            let clean = trimmed.replace(['\r', '\n'], "");
+            content.push_str(&clean);
+            content.push('\n');
+        }
+        write_private_file(&path, &content)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempEnvFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn ensure_network(name: &str) -> Result<(), String> {
+    if run_docker_with_timeout(&["network", "inspect", name], Duration::from_secs(15)).is_ok() {
+        return Ok(());
+    }
+    run_docker_with_timeout(&["network", "create", name], Duration::from_secs(20))?;
+    Ok(())
+}
+
+/// Inspects a running container's active `Config.Env` in RAM (used for Blue/Green env carryover).
+#[allow(dead_code)]
+pub fn inspect_container_env(name: &str) -> Result<Vec<String>, String> {
+    let out = run_docker_with_timeout(
+        &["inspect", "--format", "{{json .Config.Env}}", name],
+        Duration::from_secs(15),
+    )?;
+    serde_json::from_str::<Vec<String>>(&out)
+        .map_err(|e| format!("Failed to parse container env JSON: {e}"))
+}
+
+fn read_meta(dir: &Path) -> Option<ServiceMeta> {
+    let path = dir.join("meta.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<ServiceMeta>(&raw).ok()
+}
+
+fn write_meta(dir: &Path, meta: &ServiceMeta) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("Failed to serialize service metadata: {e}"))?;
+    write_private_file(&dir.join("meta.json"), &json)
+}
+
+fn container_status(name: &str) -> String {
+    match run_docker_with_timeout(
+        &["inspect", "--format", "{{.State.Status}}", name],
+        Duration::from_secs(10),
+    ) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => "stopped".to_string(),
+    }
+}
+
+fn run_managed_container(meta: &ServiceMeta, env_vars: &[String]) -> Result<(), String> {
+    if meta.image.trim().is_empty() {
+        return Err("Container image cannot be empty.".to_string());
+    }
+    ensure_network(&meta.network)?;
+
+    // Stop/remove any previous container with the same name before recreating.
+    let _ = run_docker_with_timeout(&["rm", "-f", &meta.container_name], Duration::from_secs(30));
+
+    let env_file = TempEnvFile::create(env_vars)?;
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        meta.container_name.clone(),
+        "--restart".to_string(),
+        "unless-stopped".to_string(),
+        "--network".to_string(),
+        meta.network.clone(),
+    ];
+
+    if meta.cpu_limit > 0.0 {
+        args.push("--cpus".to_string());
+        args.push(format!("{:.2}", meta.cpu_limit));
+    }
+    if meta.ram_limit_mb >= 16.0 {
+        args.push("--memory".to_string());
+        args.push(format!("{}m", meta.ram_limit_mb.round() as u64));
+    }
+    if meta.host_port > 0 && meta.container_port > 0 {
+        args.push("-p".to_string());
+        args.push(format!("127.0.0.1:{}:{}", meta.host_port, meta.container_port));
+    }
+    if !env_vars.is_empty() {
+        args.push("--env-file".to_string());
+        args.push(env_file.path.to_string_lossy().to_string());
+    }
+    args.push(meta.image.clone());
+
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run_docker_with_timeout(&arg_refs, Duration::from_secs(180))?;
+    Ok(())
 }
 
 pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
@@ -61,18 +254,29 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
         };
         for svc_entry in svcs.flatten() {
             let svc_path = svc_entry.path();
-            let compose_file = svc_path.join("docker-compose.yml");
-            if !compose_file.is_file() {
+            let svc_name = svc_entry.file_name().to_string_lossy().to_string();
+
+            if let Some(meta) = read_meta(&svc_path) {
+                let status = container_status(&meta.container_name);
+                out.push(ServiceSummary {
+                    project: proj_name.clone(),
+                    service: svc_name,
+                    compose_path: svc_path.join("meta.json").display().to_string(),
+                    status,
+                });
                 continue;
             }
-            let svc_name = svc_entry.file_name().to_string_lossy().to_string();
-            let status = compose_status(&compose_file);
-            out.push(ServiceSummary {
-                project: proj_name.clone(),
-                service: svc_name,
-                compose_path: compose_file.display().to_string(),
-                status,
-            });
+
+            let compose_file = svc_path.join("docker-compose.yml");
+            if compose_file.is_file() {
+                let status = compose_status(&compose_file);
+                out.push(ServiceSummary {
+                    project: proj_name.clone(),
+                    service: svc_name,
+                    compose_path: compose_file.display().to_string(),
+                    status,
+                });
+            }
         }
     }
     Ok(out)
@@ -84,50 +288,92 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create stack dir '{}': {e}", dir.display()))?;
 
-    let compose_file = dir.join("docker-compose.yml");
-    if let Err(err) = fs::write(&compose_file, &req.compose_yaml) {
-        if !existed {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        return Err(format!("Failed to write docker-compose.yml: {err}"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        if let Err(err) = fs::set_permissions(&compose_file, perms) {
+    // Preferred path: direct container runner with in-memory env injection (no plaintext .env on /opt/apps/).
+    if !req.image.trim().is_empty() {
+        let cname = container_name(&req.project, &req.service);
+        let meta = ServiceMeta {
+            project: req.project.clone(),
+            service: req.service.clone(),
+            kind: req.kind.clone(),
+            image: req.image.trim().to_string(),
+            container_name: cname.clone(),
+            cpu_limit: req.cpu_limit.max(0.0),
+            ram_limit_mb: req.ram_limit_mb.max(0.0),
+            host_port: req.host_port,
+            container_port: req.container_port,
+            network: INTERNAL_NETWORK.to_string(),
+        };
+        if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
                 let _ = fs::remove_dir_all(&dir);
             }
-            return Err(format!("Failed to restrict docker-compose.yml permissions: {err}"));
+            return Err(err);
         }
+
+        if req.start {
+            let mut merged_env = req.env_vars.clone();
+            if merged_env.is_empty() && !req.env_content.trim().is_empty() {
+                for line in req.env_content.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() && !t.starts_with('#') && t.contains('=') {
+                        merged_env.push(t.to_string());
+                    }
+                }
+            }
+            if let Err(err) = run_managed_container(&meta, &merged_env) {
+                if !existed {
+                    let _ = run_docker_with_timeout(&["rm", "-f", &cname], Duration::from_secs(20));
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                return Err(err);
+            }
+        }
+
+        let status = container_status(&cname);
+        return Ok(ServiceSummary {
+            project: req.project.clone(),
+            service: req.service.clone(),
+            compose_path: dir.join("meta.json").display().to_string(),
+            status,
+        });
+    }
+
+    // Legacy Docker Compose mode
+    if req.compose_yaml.trim().is_empty() {
+        if !existed {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        return Err("Provide either `image` or `compose_yaml`.".to_string());
+    }
+
+    let compose_file = dir.join("docker-compose.yml");
+    if let Err(err) = write_private_file(&compose_file, &req.compose_yaml) {
+        if !existed {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        return Err(err);
     }
 
     if !req.env_content.trim().is_empty() {
         let env_file = dir.join(".env");
-        if let Err(err) = fs::write(&env_file, &req.env_content) {
+        if let Err(err) = write_private_file(&env_file, &req.env_content) {
             if !existed {
                 let _ = fs::remove_dir_all(&dir);
             }
-            return Err(format!("Failed to write .env: {err}"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            if let Err(err) = fs::set_permissions(&env_file, perms) {
-                if !existed {
-                    let _ = fs::remove_dir_all(&dir);
-                }
-                return Err(format!("Failed to restrict .env permissions: {err}"));
-            }
+            return Err(err);
         }
     }
 
     if req.start {
-        if let Err(err) = run_compose_with_timeout(&compose_file, &["up", "-d"], Duration::from_secs(180)) {
+        if let Err(err) =
+            run_compose_with_timeout(&compose_file, &["up", "-d"], Duration::from_secs(180))
+        {
             if !existed {
-                let _ = run_compose_with_timeout(&compose_file, &["down", "--remove-orphans"], Duration::from_secs(30));
+                let _ = run_compose_with_timeout(
+                    &compose_file,
+                    &["down", "--remove-orphans"],
+                    Duration::from_secs(30),
+                );
                 let _ = fs::remove_dir_all(&dir);
             }
             return Err(err);
@@ -143,8 +389,28 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
     })
 }
 
+/// Replaces the running container's environment variables in memory (zero plaintext `.env` on disk)
+/// and restarts it with the exact same image, network, ports, and CPU/RAM limits.
+pub fn sync_service_env(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+    req: &SyncEnvRequest,
+) -> Result<String, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let meta = read_meta(&dir).ok_or_else(|| {
+        format!("Service '{project}/{service}' is not managed by the container runner.")
+    })?;
+    run_managed_container(&meta, &req.env_vars)?;
+    Ok(format!("Synced {} env var(s) and restarted '{}'.", req.env_vars.len(), meta.container_name))
+}
+
 pub fn start_service(apps_dir: &str, project: &str, service: &str) -> Result<String, String> {
-    let compose_file = stack_dir(apps_dir, project, service)?.join("docker-compose.yml");
+    let dir = stack_dir(apps_dir, project, service)?;
+    if let Some(meta) = read_meta(&dir) {
+        return run_docker_with_timeout(&["start", &meta.container_name], Duration::from_secs(30));
+    }
+    let compose_file = dir.join("docker-compose.yml");
     if !compose_file.is_file() {
         return Err(format!("Service '{project}/{service}' not found"));
     }
@@ -152,7 +418,11 @@ pub fn start_service(apps_dir: &str, project: &str, service: &str) -> Result<Str
 }
 
 pub fn stop_service(apps_dir: &str, project: &str, service: &str) -> Result<String, String> {
-    let compose_file = stack_dir(apps_dir, project, service)?.join("docker-compose.yml");
+    let dir = stack_dir(apps_dir, project, service)?;
+    if let Some(meta) = read_meta(&dir) {
+        return run_docker_with_timeout(&["stop", &meta.container_name], Duration::from_secs(30));
+    }
+    let compose_file = dir.join("docker-compose.yml");
     if !compose_file.is_file() {
         return Err(format!("Service '{project}/{service}' not found"));
     }
@@ -163,6 +433,9 @@ pub fn delete_service(apps_dir: &str, project: &str, service: &str) -> Result<St
     let dir = stack_dir(apps_dir, project, service)?;
     if !dir.exists() {
         return Err(format!("Service '{project}/{service}' not found"));
+    }
+    if let Some(meta) = read_meta(&dir) {
+        let _ = run_docker_with_timeout(&["rm", "-f", &meta.container_name], Duration::from_secs(30));
     }
     let compose_file = dir.join("docker-compose.yml");
     if compose_file.is_file() {
@@ -179,11 +452,18 @@ pub fn service_logs(
     service: &str,
     tail: usize,
 ) -> Result<String, String> {
-    let compose_file = stack_dir(apps_dir, project, service)?.join("docker-compose.yml");
+    let dir = stack_dir(apps_dir, project, service)?;
+    let tail_arg = tail.clamp(1, 2000).to_string();
+    if let Some(meta) = read_meta(&dir) {
+        return run_docker_with_timeout(
+            &["logs", "--tail", &tail_arg, &meta.container_name],
+            Duration::from_secs(30),
+        );
+    }
+    let compose_file = dir.join("docker-compose.yml");
     if !compose_file.is_file() {
         return Err(format!("Service '{project}/{service}' not found"));
     }
-    let tail_arg = tail.clamp(1, 2000).to_string();
     run_compose(&compose_file, &["logs", "--no-color", "--tail", &tail_arg])
 }
 
@@ -191,29 +471,33 @@ fn run_compose(compose_file: &Path, args: &[&str]) -> Result<String, String> {
     run_compose_with_timeout(compose_file, args, Duration::from_secs(60))
 }
 
-fn drain_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = (&mut reader).take(cap as u64).read_to_end(&mut buf);
-    // Keep draining remaining bytes so the child process never blocks on a full pipe.
-    let _ = std::io::copy(&mut reader, &mut std::io::sink());
-    buf
-}
-
 fn run_compose_with_timeout(
     compose_file: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
+    let mut full_args: Vec<&str> = vec!["compose", "-f"];
+    let file_str = compose_file.to_string_lossy();
+    full_args.push(&file_str);
+    full_args.extend_from_slice(args);
+    run_docker_with_timeout(&full_args, timeout)
+}
+
+fn drain_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = (&mut reader).take(cap as u64).read_to_end(&mut buf);
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    buf
+}
+
+fn run_docker_with_timeout(args: &[&str], timeout: Duration) -> Result<String, String> {
     const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
     let mut child = Command::new("docker")
-        .arg("compose")
-        .arg("-f")
-        .arg(compose_file)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to execute docker compose: {e}"))?;
+        .map_err(|e| format!("Failed to execute docker: {e}"))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -236,17 +520,14 @@ fn run_compose_with_timeout(
                     let _ = child.wait();
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
-                    return Err(format!(
-                        "docker compose timed out after {}s",
-                        timeout.as_secs()
-                    ));
+                    return Err(format!("docker timed out after {}s", timeout.as_secs()));
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Failed while waiting for docker compose: {e}"));
+                return Err(format!("Failed while waiting for docker: {e}"));
             }
         }
     };

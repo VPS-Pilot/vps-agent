@@ -16,7 +16,7 @@ use crate::auth::is_authorized;
 use crate::config::{default_config_path, load_config};
 use crate::services::{
     create_service, delete_service, list_services, service_logs, start_service, stop_service,
-    CreateServiceRequest,
+    sync_service_env, CreateServiceRequest, SyncEnvRequest,
 };
 use crate::system::{collect_system_info, read_uptime_secs};
 
@@ -152,6 +152,52 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
             };
             match create_service(&cfg.apps_dir, &payload) {
                 Ok(summary) => respond_json(request, 201, &summary),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
+            }
+        }
+        (Method::Post, ["services", project, service, "env"]) => {
+            const MAX_BODY_BYTES: usize = 256 * 1024;
+            let mut buf = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                return;
+            }
+            if buf.len() > MAX_BODY_BYTES {
+                respond_json(
+                    request,
+                    413,
+                    &json!({ "error": "Payload too large (max 256 KB)" }),
+                );
+                return;
+            }
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid UTF-8 body: {err}") }),
+                    );
+                    return;
+                }
+            };
+            let payload: SyncEnvRequest = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid JSON: {err}") }),
+                    );
+                    return;
+                }
+            };
+            match sync_service_env(&cfg.apps_dir, project, service, &payload) {
+                Ok(out) => respond_json(request, 200, &json!({ "ok": true, "output": out })),
                 Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
         }
