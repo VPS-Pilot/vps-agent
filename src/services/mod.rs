@@ -58,6 +58,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     cpu_limit: meta.cpu_limit,
                     ram_limit_mb: meta.ram_limit_mb,
                     last_error: meta.last_error,
+                    repo_full: meta.repo_full,
                 });
                 continue;
             }
@@ -75,6 +76,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     cpu_limit: 0.0,
                     ram_limit_mb: 0.0,
                     last_error: String::new(),
+                    repo_full: String::new(),
                 });
             }
         }
@@ -88,9 +90,18 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create stack dir '{}': {e}", dir.display()))?;
 
-    // Preferred path: direct container runner with in-memory env injection (no plaintext .env on /opt/apps/).
+    // Preferred path: direct container runner with in-memory env injection.
     if !req.image.trim().is_empty() {
         let cname = container_name(&req.project, &req.service);
+        let mut merged_env = req.env_vars.clone();
+        if merged_env.is_empty() && !req.env_content.trim().is_empty() {
+            for line in req.env_content.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with('#') && t.contains('=') {
+                    merged_env.push(t.to_string());
+                }
+            }
+        }
         let meta = ServiceMeta {
             project: req.project.clone(),
             service: req.service.clone(),
@@ -106,6 +117,12 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             active_slot: String::new(),
             previous_image: String::new(),
             last_error: String::new(),
+            repo_full: req.repo_full.trim().to_string(),
+            pending_env: if req.start {
+                Vec::new()
+            } else {
+                merged_env.clone()
+            },
         };
         if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
@@ -115,15 +132,6 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         }
 
         if req.start {
-            let mut merged_env = req.env_vars.clone();
-            if merged_env.is_empty() && !req.env_content.trim().is_empty() {
-                for line in req.env_content.lines() {
-                    let t = line.trim();
-                    if !t.is_empty() && !t.starts_with('#') && t.contains('=') {
-                        merged_env.push(t.to_string());
-                    }
-                }
-            }
             if let Err(err) = run_managed_container(&meta, &merged_env) {
                 if !existed {
                     let _ = run_docker_with_timeout(&["rm", "-f", &cname], Duration::from_secs(20));
@@ -148,6 +156,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             cpu_limit: meta.cpu_limit,
             ram_limit_mb: meta.ram_limit_mb,
             last_error: String::new(),
+            repo_full: meta.repo_full,
         });
     }
 
@@ -204,6 +213,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         cpu_limit: 0.0,
         ram_limit_mb: 0.0,
         last_error: String::new(),
+        repo_full: String::new(),
     })
 }
 
@@ -216,15 +226,28 @@ pub fn sync_service_env(
     req: &SyncEnvRequest,
 ) -> Result<String, String> {
     let dir = stack_dir(apps_dir, project, service)?;
-    let meta = read_meta(&dir).ok_or_else(|| {
+    let mut meta = read_meta(&dir).ok_or_else(|| {
         format!("Service '{project}/{service}' is not managed by the container runner.")
     })?;
-    run_managed_container(&meta, &req.env_vars)?;
-    Ok(format!(
-        "Synced {} env var(s) and restarted '{}'.",
-        req.env_vars.len(),
-        meta.container_name
-    ))
+    if container_status(&meta.container_name) == "running" {
+        run_managed_container(&meta, &req.env_vars)?;
+        meta.pending_env.clear();
+        let _ = write_meta(&dir, &meta);
+        Ok(format!(
+            "Synced {} env var(s) and restarted '{}'.",
+            req.env_vars.len(),
+            meta.container_name
+        ))
+    } else {
+        // Container not live yet (e.g. awaiting first GitHub Actions deploy or previous deploy failed).
+        // Save as pending_env so the next deploy picks them up automatically.
+        meta.pending_env = req.env_vars.clone();
+        write_meta(&dir, &meta)?;
+        Ok(format!(
+            "Saved {} env var(s) for next deploy of '{project}/{service}'.",
+            req.env_vars.len()
+        ))
+    }
 }
 
 pub fn start_service(apps_dir: &str, project: &str, service: &str) -> Result<String, String> {

@@ -28,6 +28,12 @@ pub struct ServiceMeta {
     pub previous_image: String,
     #[serde(default)]
     pub last_error: String,
+    #[serde(default)]
+    pub repo_full: String,
+    /// Temporary holding area for env vars pushed from DevPanel before the first deploy
+    /// succeeds (or when Sync Env runs while no container is live). Cleared once injected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_env: Vec<String>,
 }
 
 pub fn default_health_path() -> String {
@@ -75,6 +81,8 @@ pub struct ServiceSummary {
     pub ram_limit_mb: f32,
     #[serde(default)]
     pub last_error: String,
+    #[serde(default)]
+    pub repo_full: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -104,6 +112,8 @@ pub struct CreateServiceRequest {
     pub env_content: String,
     #[serde(default = "default_true")]
     pub start: bool,
+    #[serde(default)]
+    pub repo_full: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

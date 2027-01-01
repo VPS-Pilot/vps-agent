@@ -95,8 +95,14 @@ pub fn deploy_service(
     let old_container = meta.container_name.clone();
     let standby_container = format!("dp-{project}-{service}-{new_slot}");
 
-    // Carry over active Env in RAM so auto-deploys never lose secrets when laptop is closed.
-    let inherited_env = inspect_container_env(&old_container).unwrap_or_default();
+    // Prefer pending_env (pushed from DevPanel for first deploy or updated via Sync Env).
+    // Otherwise carry over active Env in RAM from the running container so auto-deploys
+    // never lose secrets when the laptop is closed.
+    let inherited_env = if !meta.pending_env.is_empty() {
+        meta.pending_env.clone()
+    } else {
+        inspect_container_env(&old_container).unwrap_or_default()
+    };
     let health_path = if !req.health_path.trim().is_empty() {
         req.health_path.trim().to_string()
     } else if !meta.health_path.trim().is_empty() {
@@ -207,6 +213,7 @@ pub fn deploy_service(
     meta.health_path = health_path;
     meta.container_name = standby_container.clone();
     meta.last_error.clear();
+    meta.pending_env.clear();
     write_meta(&dir, &meta)?;
 
     if old_container != standby_container {
