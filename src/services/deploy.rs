@@ -175,6 +175,11 @@ pub fn deploy_service(
         args.push("--env-file".to_string());
         args.push(env_file.path.to_string_lossy().to_string());
     }
+    if !meta.domain.trim().is_empty() {
+        let router = format!("{}-{}", meta.project, meta.service);
+        let labels = super::ingress::traefik_labels(&router, meta.domain.trim(), meta.container_port);
+        args.extend(labels);
+    }
     args.push(new_image.to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -263,6 +268,15 @@ pub fn deploy_service(
         "",
     );
     write_meta(&dir, &meta)?;
+
+    // Connect healthy new slot to `proxy` network so Traefik begins routing traffic to it.
+    if !meta.domain.trim().is_empty() {
+        let _ = ensure_network(super::ingress::PROXY_NETWORK);
+        let _ = run_docker_with_timeout(
+            &["network", "connect", super::ingress::PROXY_NETWORK, &standby_container],
+            Duration::from_secs(15),
+        );
+    }
 
     if old_container != standby_container {
         thread::sleep(Duration::from_secs(3));

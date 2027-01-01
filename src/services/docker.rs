@@ -82,10 +82,23 @@ pub fn run_managed_container(meta: &ServiceMeta, env_vars: &[String]) -> Result<
         args.push("--env-file".to_string());
         args.push(env_file.path.to_string_lossy().to_string());
     }
+    if !meta.domain.trim().is_empty() {
+        let router = format!("{}-{}", meta.project, meta.service);
+        let labels = super::ingress::traefik_labels(&router, meta.domain.trim(), meta.container_port);
+        args.extend(labels);
+    }
     args.push(meta.image.clone());
 
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     run_docker_with_timeout(&arg_refs, Duration::from_secs(180))?;
+
+    if !meta.domain.trim().is_empty() {
+        let _ = ensure_network(super::ingress::PROXY_NETWORK);
+        let _ = run_docker_with_timeout(
+            &["network", "connect", super::ingress::PROXY_NETWORK, &meta.container_name],
+            Duration::from_secs(15),
+        );
+    }
     Ok(())
 }
 

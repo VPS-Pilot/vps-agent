@@ -1,6 +1,7 @@
 mod deploy;
 mod docker;
 mod fs_util;
+mod ingress;
 mod stats;
 mod types;
 
@@ -12,7 +13,7 @@ pub use deploy::{deploy_service, rollback_service};
 pub use stats::ServiceStatsResponse;
 pub use types::{
     CreateServiceRequest, DeployRequest, DeploymentRecord, ServiceMeta, ServiceSummary,
-    SyncEnvRequest, UpdateSettingsRequest, INTERNAL_NETWORK,
+    SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest, INTERNAL_NETWORK,
 };
 
 use docker::{
@@ -64,6 +65,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     ram_limit_mb: meta.ram_limit_mb,
                     last_error: meta.last_error,
                     repo_full: meta.repo_full,
+                    domain: meta.domain,
                 });
                 continue;
             }
@@ -82,6 +84,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     ram_limit_mb: 0.0,
                     last_error: String::new(),
                     repo_full: String::new(),
+                    domain: String::new(),
                 });
             }
         }
@@ -107,6 +110,30 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
                 }
             }
         }
+        let normalized_domain = req
+            .domain
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_lowercase();
+        let has_domain = !normalized_domain.is_empty();
+        if has_domain {
+            if !normalized_domain.contains('.') || normalized_domain.contains(' ') {
+                if !existed {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                return Err(format!("Invalid domain '{normalized_domain}'"));
+            }
+            if req.start {
+                if let Err(err) = ingress::ensure_traefik("", &normalized_domain) {
+                    if !existed {
+                        let _ = fs::remove_dir_all(&dir);
+                    }
+                    return Err(err);
+                }
+            }
+        }
         let meta = ServiceMeta {
             project: req.project.clone(),
             service: req.service.clone(),
@@ -129,6 +156,12 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
                 merged_env.clone()
             },
             deployments: Vec::new(),
+            domain: normalized_domain,
+            domain_mode: if has_domain {
+                "direct".to_string()
+            } else {
+                String::new()
+            },
         };
         if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
@@ -163,6 +196,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             ram_limit_mb: meta.ram_limit_mb,
             last_error: String::new(),
             repo_full: meta.repo_full,
+            domain: meta.domain,
         });
     }
 
@@ -220,6 +254,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         ram_limit_mb: 0.0,
         last_error: String::new(),
         repo_full: String::new(),
+        domain: String::new(),
     })
 }
 
@@ -456,6 +491,98 @@ pub fn update_service_settings(
         ram_limit_mb: meta.ram_limit_mb,
         last_error: meta.last_error,
         repo_full: meta.repo_full,
+        domain: meta.domain,
+    })
+}
+
+/// Lazily enables Direct Traefik + free Let's Encrypt HTTPS for a service.
+pub fn set_service_domain(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+    req: &SetDomainRequest,
+) -> Result<ServiceSummary, String> {
+    let domain = req
+        .domain
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_lowercase();
+    if domain.is_empty() || !domain.contains('.') || domain.contains(' ') {
+        return Err(format!("Invalid domain '{domain}'"));
+    }
+
+    ingress::ensure_traefik(&req.email, &domain)?;
+
+    let dir = stack_dir(apps_dir, project, service)?;
+    let mut meta = read_meta(&dir)
+        .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+
+    meta.domain = domain;
+    meta.domain_mode = if req.mode.trim().is_empty() {
+        "direct".to_string()
+    } else {
+        req.mode.trim().to_string()
+    };
+    if req.port > 0 {
+        meta.container_port = req.port;
+    }
+    write_meta(&dir, &meta)?;
+
+    if container_status(&meta.container_name) == "running" {
+        let env_vars = inspect_container_env(&meta.container_name).unwrap_or_default();
+        run_managed_container(&meta, &env_vars)?;
+    }
+
+    let status = container_status(&meta.container_name);
+    Ok(ServiceSummary {
+        project: meta.project,
+        service: meta.service,
+        compose_path: dir.join("meta.json").display().to_string(),
+        status,
+        kind: meta.kind,
+        image: meta.image,
+        cpu_limit: meta.cpu_limit,
+        ram_limit_mb: meta.ram_limit_mb,
+        last_error: meta.last_error,
+        repo_full: meta.repo_full,
+        domain: meta.domain,
+    })
+}
+
+/// Removes public HTTPS routing for a service, making it private-only again.
+pub fn clear_service_domain(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+) -> Result<ServiceSummary, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let mut meta = read_meta(&dir)
+        .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+
+    meta.domain.clear();
+    meta.domain_mode.clear();
+    write_meta(&dir, &meta)?;
+
+    if container_status(&meta.container_name) == "running" {
+        let env_vars = inspect_container_env(&meta.container_name).unwrap_or_default();
+        run_managed_container(&meta, &env_vars)?;
+    }
+
+    let status = container_status(&meta.container_name);
+    Ok(ServiceSummary {
+        project: meta.project,
+        service: meta.service,
+        compose_path: dir.join("meta.json").display().to_string(),
+        status,
+        kind: meta.kind,
+        image: meta.image,
+        cpu_limit: meta.cpu_limit,
+        ram_limit_mb: meta.ram_limit_mb,
+        last_error: meta.last_error,
+        repo_full: meta.repo_full,
+        domain: meta.domain,
     })
 }
 

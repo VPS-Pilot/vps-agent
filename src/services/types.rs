@@ -52,6 +52,11 @@ pub struct ServiceMeta {
     /// Capped last 15 deployment records (ts, commit, image, status, duration_ms, short error).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<DeploymentRecord>,
+    /// Optional public HTTPS domain (served by on-demand Traefik ingress).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain_mode: String, // "" | "direct"
 }
 
 pub fn default_health_path() -> String {
@@ -101,6 +106,8 @@ pub struct ServiceSummary {
     pub last_error: String,
     #[serde(default)]
     pub repo_full: String,
+    #[serde(default)]
+    pub domain: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +139,8 @@ pub struct CreateServiceRequest {
     pub start: bool,
     #[serde(default)]
     pub repo_full: String,
+    #[serde(default)]
+    pub domain: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,4 +163,15 @@ pub struct UpdateSettingsRequest {
     pub container_port: Option<u16>,
     #[serde(default)]
     pub repo_full: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetDomainRequest {
+    pub domain: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub mode: String, // "direct"
 }

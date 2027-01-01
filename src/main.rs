@@ -16,10 +16,10 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::auth::is_authorized;
 use crate::config::{default_config_path, load_config};
 use crate::services::{
-    create_service, delete_service, deploy_service, list_deployments, list_service_env_keys,
-    list_services, rollback_service, service_logs, service_stats, start_service, stop_service,
-    sync_service_env, update_service_settings, CreateServiceRequest, DeployRequest, SyncEnvRequest,
-    UpdateSettingsRequest,
+    clear_service_domain, create_service, delete_service, deploy_service, list_deployments,
+    list_service_env_keys, list_services, rollback_service, service_logs, service_stats,
+    set_service_domain, start_service, stop_service, sync_service_env, update_service_settings,
+    CreateServiceRequest, DeployRequest, SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest,
 };
 use crate::system::{collect_system_info, read_uptime_secs};
 
@@ -325,6 +325,42 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
             match service_stats(&cfg.apps_dir, project, service) {
                 Ok(stats) => respond_json(request, 200, &stats),
                 Err(err) => respond_json(request, 404, &json!({ "error": err })),
+            }
+        }
+        (Method::Post, ["services", project, service, "domain"]) => {
+            const MAX_BODY_BYTES: usize = 16 * 1024;
+            let mut buf = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                return;
+            }
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    respond_json(request, 400, &json!({ "error": format!("Invalid UTF-8: {err}") }));
+                    return;
+                }
+            };
+            let payload: SetDomainRequest = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    respond_json(request, 400, &json!({ "error": format!("Invalid JSON: {err}") }));
+                    return;
+                }
+            };
+            match set_service_domain(&cfg.apps_dir, project, service, &payload) {
+                Ok(summary) => respond_json(request, 200, &summary),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
+            }
+        }
+        (Method::Delete, ["services", project, service, "domain"]) => {
+            match clear_service_domain(&cfg.apps_dir, project, service) {
+                Ok(summary) => respond_json(request, 200, &summary),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
         }
         (Method::Patch, ["services", project, service, "settings"]) => {
