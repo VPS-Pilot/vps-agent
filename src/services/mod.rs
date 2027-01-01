@@ -303,15 +303,21 @@ pub fn service_logs(
     service: &str,
     tail: usize,
     since: Option<u64>,
+    until: Option<u64>,
 ) -> Result<String, String> {
     let dir = stack_dir(apps_dir, project, service)?;
-    let tail_arg = tail.clamp(1, 2000).to_string();
+    let tail_arg = tail.clamp(1, 500).to_string();
     let since_arg = since.map(|ts| ts.to_string());
+    let until_arg = until.map(|ts| ts.to_string());
     if let Some(meta) = read_meta(&dir) {
         let mut args = vec!["logs", "--timestamps", "--tail", tail_arg.as_str()];
         if let Some(s) = since_arg.as_deref() {
             args.push("--since");
             args.push(s);
+        }
+        if let Some(u) = until_arg.as_deref() {
+            args.push("--until");
+            args.push(u);
         }
         args.push(&meta.container_name);
         return run_docker_with_timeout(&args, Duration::from_secs(30));
@@ -325,10 +331,14 @@ pub fn service_logs(
         args.push("--since");
         args.push(s);
     }
+    if let Some(u) = until_arg.as_deref() {
+        args.push("--until");
+        args.push(u);
+    }
     run_compose(&compose_file, &args)
 }
 
-/// Returns the capped last 15 deployment records stored in `meta.json`.
+/// Returns the capped last 15 deployment records (prefers SQLite, falls back to `meta.json`).
 pub fn list_deployments(
     apps_dir: &str,
     project: &str,
@@ -337,6 +347,12 @@ pub fn list_deployments(
     let dir = stack_dir(apps_dir, project, service)?;
     let meta = read_meta(&dir)
         .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+    let key = format!("{project}/{service}");
+    if let Some(rows) = crate::db::query_deployments(&key) {
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+    }
     Ok(meta.deployments)
 }
 

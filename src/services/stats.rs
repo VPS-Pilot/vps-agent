@@ -217,6 +217,14 @@ pub fn read_service_stats(key: &str, container_name: &str) -> ServiceStatsRespon
         while entry.history.len() > MAX_RING_SAMPLES {
             entry.history.pop_front();
         }
+        crate::db::record_metric_10s(
+            key,
+            ts_sec as i64,
+            sample.cpu_cores,
+            sample.ram_used_mb,
+            sample.rx_kbps,
+            sample.tx_kbps,
+        );
     }
 
     ServiceStatsResponse {

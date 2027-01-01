@@ -36,10 +36,12 @@ fn record_deployment(
             image: image.to_string(),
             status: status.to_string(),
             duration_ms,
-            error: short_err,
+            error: short_err.clone(),
         },
     );
     meta.deployments.truncate(MAX_DEPLOY_HISTORY);
+    let key = format!("{}/{}", meta.project, meta.service);
+    crate::db::record_deployment(&key, ts, commit, image, status, duration_ms, &short_err);
 }
 
 fn http_health_ok(ip: &str, port: u16, path: &str) -> bool {

@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod db;
 mod services;
 mod system;
 
@@ -34,6 +35,32 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    let db_path = db::default_db_path();
+    if let Err(err) = db::init_db(&db_path) {
+        eprintln!("[vps-agent] SQLite disabled: {err}");
+    } else {
+        println!("[vps-agent] SQLite ready at {}", db_path.display());
+        let apps_dir = cfg.apps_dir.clone();
+        thread::spawn(move || {
+            let mut tick: u64 = 0;
+            loop {
+                thread::sleep(std::time::Duration::from_secs(10));
+                tick = tick.wrapping_add(1);
+                if let Ok(list) = list_services(&apps_dir) {
+                    for s in list {
+                        if s.status == "running" {
+                            let _ = service_stats(&apps_dir, &s.project, &s.service);
+                        }
+                    }
+                }
+                // Roll up + prune every 5 minutes (30 * 10s), incremental_vacuum every hour (360 * 10s).
+                if tick % 30 == 0 {
+                    db::rollup_and_prune(tick % 360 == 0);
+                }
+            }
+        });
+    }
 
     let server = match Server::http(&cfg.bind_addr) {
         Ok(s) => s,
@@ -274,9 +301,10 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
             }
         }
         (Method::Get, ["services", project, service, "logs"]) => {
-            let tail = parse_query_usize(query, "tail").unwrap_or(200);
+            let tail = parse_query_usize(query, "tail").unwrap_or(100);
             let since = parse_query_u64(query, "since");
-            match service_logs(&cfg.apps_dir, project, service, tail, since) {
+            let until = parse_query_u64(query, "until");
+            match service_logs(&cfg.apps_dir, project, service, tail, since, until) {
                 Ok(logs) => respond_json(request, 200, &json!({ "logs": logs })),
                 Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
