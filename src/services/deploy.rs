@@ -1,14 +1,46 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::docker::{
     container_status, ensure_network, inspect_container_env, run_docker_with_stdin,
     run_docker_with_timeout,
 };
 use super::fs_util::{read_meta, stack_dir, write_meta, TempEnvFile};
-use super::types::DeployRequest;
+use super::types::{DeployRequest, DeploymentRecord, ServiceMeta, MAX_DEPLOY_HISTORY};
+
+fn record_deployment(
+    meta: &mut ServiceMeta,
+    commit: &str,
+    image: &str,
+    status: &str,
+    duration_ms: u64,
+    error: &str,
+) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let short_err = if error.chars().count() > 280 {
+        let truncated: String = error.chars().take(280).collect();
+        format!("{truncated}...")
+    } else {
+        error.to_string()
+    };
+    meta.deployments.insert(
+        0,
+        DeploymentRecord {
+            ts,
+            commit: commit.to_string(),
+            image: image.to_string(),
+            status: status.to_string(),
+            duration_ms,
+            error: short_err,
+        },
+    );
+    meta.deployments.truncate(MAX_DEPLOY_HISTORY);
+}
 
 fn http_health_ok(ip: &str, port: u16, path: &str) -> bool {
     let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else {
@@ -57,6 +89,7 @@ pub fn deploy_service(
     let mut meta = read_meta(&dir).ok_or_else(|| {
         format!("Service '{project}/{service}' not found (register it in DevPanel first).")
     })?;
+    let started = Instant::now();
 
     let new_image = req.image.trim();
     if new_image.is_empty() || new_image.starts_with('-') {
@@ -72,6 +105,7 @@ pub fn deploy_service(
         ) {
             let msg = format!("GHCR login failed: {err}");
             meta.last_error = msg.clone();
+            record_deployment(&mut meta, &req.commit, new_image, "failed", started.elapsed().as_millis() as u64, &msg);
             let _ = write_meta(&dir, &meta);
             return Err(msg);
         }
@@ -80,12 +114,14 @@ pub fn deploy_service(
         if let Err(e) = pull_res {
             let msg = format!("Failed to pull '{new_image}': {e}");
             meta.last_error = msg.clone();
+            record_deployment(&mut meta, &req.commit, new_image, "failed", started.elapsed().as_millis() as u64, &msg);
             let _ = write_meta(&dir, &meta);
             return Err(msg);
         }
     } else if let Err(e) = run_docker_with_timeout(&["pull", new_image], Duration::from_secs(180)) {
         let msg = format!("Failed to pull '{new_image}': {e}");
         meta.last_error = msg.clone();
+        record_deployment(&mut meta, &req.commit, new_image, "failed", started.elapsed().as_millis() as u64, &msg);
         let _ = write_meta(&dir, &meta);
         return Err(msg);
     }
@@ -160,6 +196,7 @@ pub fn deploy_service(
                 "Deploy aborted — standby '{standby_container}' exited ({status}). Active container untouched.\n{crash_logs}"
             );
             meta.last_error = msg.clone();
+            record_deployment(&mut meta, &req.commit, new_image, "failed", started.elapsed().as_millis() as u64, &msg);
             let _ = write_meta(&dir, &meta);
             return Err(msg);
         }
@@ -201,6 +238,7 @@ pub fn deploy_service(
             "Deploy aborted — health check timed out after 30s on '{health_path}'. Active container untouched.\n{crash_logs}"
         );
         meta.last_error = msg.clone();
+        record_deployment(&mut meta, &req.commit, new_image, "failed", started.elapsed().as_millis() as u64, &msg);
         let _ = write_meta(&dir, &meta);
         return Err(msg);
     }
@@ -214,6 +252,14 @@ pub fn deploy_service(
     meta.container_name = standby_container.clone();
     meta.last_error.clear();
     meta.pending_env.clear();
+    record_deployment(
+        &mut meta,
+        &req.commit,
+        new_image,
+        "success",
+        started.elapsed().as_millis() as u64,
+        "",
+    );
     write_meta(&dir, &meta)?;
 
     if old_container != standby_container {

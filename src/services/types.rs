@@ -1,6 +1,21 @@
 use serde::{Deserialize, Serialize};
 
 pub const INTERNAL_NETWORK: &str = "devpanel-internal";
+pub const MAX_DEPLOY_HISTORY: usize = 15;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeploymentRecord {
+    pub ts: u64,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub image: String,
+    pub status: String, // "success" | "failed"
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceMeta {
@@ -34,6 +49,9 @@ pub struct ServiceMeta {
     /// succeeds (or when Sync Env runs while no container is live). Cleared once injected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_env: Vec<String>,
+    /// Capped last 15 deployment records (ts, commit, image, status, duration_ms, short error).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployments: Vec<DeploymentRecord>,
 }
 
 pub fn default_health_path() -> String {
@@ -120,4 +138,20 @@ pub struct CreateServiceRequest {
 pub struct SyncEnvRequest {
     #[serde(default)]
     pub env_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateSettingsRequest {
+    #[serde(default)]
+    pub cpu_limit: Option<f32>,
+    #[serde(default)]
+    pub ram_limit_mb: Option<f32>,
+    #[serde(default)]
+    pub health_path: Option<String>,
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    #[serde(default)]
+    pub container_port: Option<u16>,
+    #[serde(default)]
+    pub repo_full: Option<String>,
 }

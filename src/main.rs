@@ -15,9 +15,10 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::auth::is_authorized;
 use crate::config::{default_config_path, load_config};
 use crate::services::{
-    create_service, delete_service, deploy_service, list_services, rollback_service, service_logs,
-    start_service, stop_service, sync_service_env, CreateServiceRequest, DeployRequest,
-    SyncEnvRequest,
+    create_service, delete_service, deploy_service, list_deployments, list_service_env_keys,
+    list_services, rollback_service, service_logs, service_stats, start_service, stop_service,
+    sync_service_env, update_service_settings, CreateServiceRequest, DeployRequest, SyncEnvRequest,
+    UpdateSettingsRequest,
 };
 use crate::system::{collect_system_info, read_uptime_secs};
 
@@ -274,8 +275,73 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
         }
         (Method::Get, ["services", project, service, "logs"]) => {
             let tail = parse_query_usize(query, "tail").unwrap_or(200);
-            match service_logs(&cfg.apps_dir, project, service, tail) {
+            let since = parse_query_u64(query, "since");
+            match service_logs(&cfg.apps_dir, project, service, tail, since) {
                 Ok(logs) => respond_json(request, 200, &json!({ "logs": logs })),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
+            }
+        }
+        (Method::Get, ["services", project, service, "deployments"]) => {
+            match list_deployments(&cfg.apps_dir, project, service) {
+                Ok(deployments) => respond_json(request, 200, &json!({ "deployments": deployments })),
+                Err(err) => respond_json(request, 404, &json!({ "error": err })),
+            }
+        }
+        (Method::Get, ["services", project, service, "env"]) => {
+            match list_service_env_keys(&cfg.apps_dir, project, service) {
+                Ok((keys, source)) => respond_json(request, 200, &json!({ "keys": keys, "source": source })),
+                Err(err) => respond_json(request, 404, &json!({ "error": err })),
+            }
+        }
+        (Method::Get, ["services", project, service, "stats"]) => {
+            match service_stats(&cfg.apps_dir, project, service) {
+                Ok(stats) => respond_json(request, 200, &stats),
+                Err(err) => respond_json(request, 404, &json!({ "error": err })),
+            }
+        }
+        (Method::Patch, ["services", project, service, "settings"]) => {
+            const MAX_BODY_BYTES: usize = 64 * 1024;
+            let mut buf = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                return;
+            }
+            if buf.len() > MAX_BODY_BYTES {
+                respond_json(
+                    request,
+                    413,
+                    &json!({ "error": "Payload too large (max 64 KB)" }),
+                );
+                return;
+            }
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid UTF-8 body: {err}") }),
+                    );
+                    return;
+                }
+            };
+            let payload: UpdateSettingsRequest = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid JSON: {err}") }),
+                    );
+                    return;
+                }
+            };
+            match update_service_settings(&cfg.apps_dir, project, service, &payload) {
+                Ok(summary) => respond_json(request, 200, &summary),
                 Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
         }
@@ -286,10 +352,14 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
 }
 
 fn parse_query_usize(query: &str, key: &str) -> Option<usize> {
+    parse_query_u64(query, key).map(|v| v as usize)
+}
+
+fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
-                return v.parse::<usize>().ok();
+                return v.parse::<u64>().ok();
             }
         }
     }

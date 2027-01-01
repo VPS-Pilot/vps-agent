@@ -1,6 +1,7 @@
 mod deploy;
 mod docker;
 mod fs_util;
+mod stats;
 mod types;
 
 use std::fs;
@@ -8,10 +9,14 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use deploy::{deploy_service, rollback_service};
-pub use types::{CreateServiceRequest, DeployRequest, ServiceMeta, ServiceSummary, SyncEnvRequest, INTERNAL_NETWORK};
+pub use stats::ServiceStatsResponse;
+pub use types::{
+    CreateServiceRequest, DeployRequest, DeploymentRecord, ServiceMeta, ServiceSummary,
+    SyncEnvRequest, UpdateSettingsRequest, INTERNAL_NETWORK,
+};
 
 use docker::{
-    compose_status, container_status, run_compose, run_compose_with_timeout,
+    compose_status, container_status, inspect_container_env, run_compose, run_compose_with_timeout,
     run_docker_with_timeout, run_managed_container,
 };
 use fs_util::{container_name, read_meta, stack_dir, write_meta, write_private_file};
@@ -123,6 +128,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             } else {
                 merged_env.clone()
             },
+            deployments: Vec::new(),
         };
         if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
@@ -296,18 +302,156 @@ pub fn service_logs(
     project: &str,
     service: &str,
     tail: usize,
+    since: Option<u64>,
 ) -> Result<String, String> {
     let dir = stack_dir(apps_dir, project, service)?;
     let tail_arg = tail.clamp(1, 2000).to_string();
+    let since_arg = since.map(|ts| ts.to_string());
     if let Some(meta) = read_meta(&dir) {
-        return run_docker_with_timeout(
-            &["logs", "--tail", &tail_arg, &meta.container_name],
-            Duration::from_secs(30),
-        );
+        let mut args = vec!["logs", "--timestamps", "--tail", tail_arg.as_str()];
+        if let Some(s) = since_arg.as_deref() {
+            args.push("--since");
+            args.push(s);
+        }
+        args.push(&meta.container_name);
+        return run_docker_with_timeout(&args, Duration::from_secs(30));
     }
     let compose_file = dir.join("docker-compose.yml");
     if !compose_file.is_file() {
         return Err(format!("Service '{project}/{service}' not found"));
     }
-    run_compose(&compose_file, &["logs", "--no-color", "--tail", &tail_arg])
+    let mut args = vec!["logs", "--no-color", "--timestamps", "--tail", tail_arg.as_str()];
+    if let Some(s) = since_arg.as_deref() {
+        args.push("--since");
+        args.push(s);
+    }
+    run_compose(&compose_file, &args)
+}
+
+/// Returns the capped last 15 deployment records stored in `meta.json`.
+pub fn list_deployments(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+) -> Result<Vec<DeploymentRecord>, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let meta = read_meta(&dir)
+        .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+    Ok(meta.deployments)
+}
+
+/// Returns environment variable KEY NAMES ONLY (never plaintext secret values over HTTP).
+pub fn list_service_env_keys(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+) -> Result<(Vec<String>, &'static str), String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let meta = read_meta(&dir)
+        .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+    let extract_keys = |entries: &[String]| -> Vec<String> {
+        let mut keys: Vec<String> = entries
+            .iter()
+            .filter_map(|e| e.split_once('=').map(|(k, _)| k.trim().to_string()))
+            .filter(|k| !k.is_empty())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    };
+    if container_status(&meta.container_name) == "running" {
+        if let Ok(env_vars) = inspect_container_env(&meta.container_name) {
+            return Ok((extract_keys(&env_vars), "container"));
+        }
+    }
+    if !meta.pending_env.is_empty() {
+        return Ok((extract_keys(&meta.pending_env), "pending"));
+    }
+    Ok((Vec::new(), "none"))
+}
+
+/// Updates service settings in `meta.json` and applies live CPU/RAM limits via `docker update`.
+pub fn update_service_settings(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+    req: &UpdateSettingsRequest,
+) -> Result<ServiceSummary, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let mut meta = read_meta(&dir)
+        .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+
+    let mut update_resources = false;
+    if let Some(cpu) = req.cpu_limit {
+        meta.cpu_limit = cpu.max(0.0);
+        update_resources = true;
+    }
+    if let Some(ram) = req.ram_limit_mb {
+        meta.ram_limit_mb = ram.max(0.0);
+        update_resources = true;
+    }
+    if let Some(hp) = &req.health_path {
+        let t = hp.trim();
+        if !t.is_empty() {
+            meta.health_path = t.to_string();
+        }
+    }
+    if let Some(p) = req.host_port {
+        meta.host_port = p;
+    }
+    if let Some(p) = req.container_port {
+        meta.container_port = p;
+    }
+    if let Some(r) = &req.repo_full {
+        meta.repo_full = r.trim().to_string();
+    }
+
+    write_meta(&dir, &meta)?;
+
+    if update_resources && container_status(&meta.container_name) == "running" {
+        let mut args: Vec<String> = vec!["update".to_string()];
+        if meta.cpu_limit > 0.0 {
+            args.push("--cpus".to_string());
+            args.push(format!("{:.2}", meta.cpu_limit));
+        }
+        if meta.ram_limit_mb >= 16.0 {
+            let mem = format!("{}m", meta.ram_limit_mb.round() as u64);
+            args.push("--memory".to_string());
+            args.push(mem.clone());
+            args.push("--memory-swap".to_string());
+            args.push(mem);
+        }
+        if args.len() > 1 {
+            args.push(meta.container_name.clone());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let _ = run_docker_with_timeout(&refs, Duration::from_secs(15));
+        }
+    }
+
+    let status = container_status(&meta.container_name);
+    Ok(ServiceSummary {
+        project: meta.project,
+        service: meta.service,
+        compose_path: dir.join("meta.json").display().to_string(),
+        status,
+        kind: meta.kind,
+        image: meta.image,
+        cpu_limit: meta.cpu_limit,
+        ram_limit_mb: meta.ram_limit_mb,
+        last_error: meta.last_error,
+        repo_full: meta.repo_full,
+    })
+}
+
+/// Returns lightweight cgroup v2 + `/proc/<pid>/net/dev` metrics + ring buffer history.
+pub fn service_stats(
+    apps_dir: &str,
+    project: &str,
+    service: &str,
+) -> Result<ServiceStatsResponse, String> {
+    let dir = stack_dir(apps_dir, project, service)?;
+    let meta = read_meta(&dir)
+        .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+    let key = format!("{project}/{service}");
+    Ok(stats::read_service_stats(&key, &meta.container_name))
 }
