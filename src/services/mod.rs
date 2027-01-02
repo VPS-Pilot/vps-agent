@@ -2,6 +2,7 @@ mod deploy;
 mod docker;
 mod fs_util;
 mod ingress;
+mod postgres;
 mod stats;
 mod types;
 
@@ -10,10 +11,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use deploy::{deploy_service, rollback_service};
+pub use postgres::create_postgres_database;
 pub use stats::ServiceStatsResponse;
 pub use types::{
-    CreateServiceRequest, DeployRequest, DeploymentRecord, ServiceMeta, ServiceSummary,
-    SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest, INTERNAL_NETWORK,
+    CreatePostgresRequest, CreateServiceRequest, DeployRequest, DeploymentRecord, ServiceMeta,
+    ServiceSummary, SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest, INTERNAL_NETWORK,
 };
 
 use docker::{
@@ -47,9 +49,10 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
 
             if let Some(meta) = read_meta(&svc_path) {
                 let raw_status = container_status(&meta.container_name);
+                let is_db = matches!(meta.kind.as_str(), "postgres" | "database" | "redis");
                 let status = if !meta.last_error.is_empty() && raw_status != "running" {
                     "failed".to_string()
-                } else if raw_status == "stopped" && meta.active_slot.is_empty() {
+                } else if raw_status == "stopped" && meta.active_slot.is_empty() && !is_db {
                     "incomplete".to_string()
                 } else {
                     raw_status
@@ -68,6 +71,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     repo_full: meta.repo_full,
                     domain: domains.first().cloned().unwrap_or_default(),
                     domains,
+                    db_info: meta.db_info,
                 });
                 continue;
             }
@@ -88,6 +92,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     repo_full: String::new(),
                     domain: String::new(),
                     domains: Vec::new(),
+                    db_info: None,
                 });
             }
         }
@@ -170,6 +175,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             } else {
                 String::new()
             },
+            db_info: None,
         };
         if let Err(err) = write_meta(&dir, &meta) {
             if !existed {
@@ -206,6 +212,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             repo_full: meta.repo_full,
             domain: meta.domain,
             domains: meta.domains,
+            db_info: None,
         });
     }
 
@@ -265,6 +272,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         repo_full: String::new(),
         domain: String::new(),
         domains: Vec::new(),
+        db_info: None,
     })
 }
 
@@ -421,9 +429,10 @@ pub fn list_service_env_keys(
         keys.dedup();
         keys
     };
-    if container_status(&meta.container_name) == "running" {
-        if let Ok(env_vars) = inspect_container_env(&meta.container_name) {
-            return Ok((extract_keys(&env_vars), "container"));
+    if let Ok(env_vars) = inspect_container_env(&meta.container_name) {
+        let keys = extract_keys(&env_vars);
+        if !keys.is_empty() {
+            return Ok((keys, "container"));
         }
     }
     if !meta.pending_env.is_empty() {
@@ -505,6 +514,7 @@ pub fn update_service_settings(
         repo_full: meta.repo_full,
         domain: domains.first().cloned().unwrap_or_default(),
         domains,
+        db_info: meta.db_info,
     })
 }
 

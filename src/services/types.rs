@@ -18,11 +18,27 @@ pub struct DeploymentRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseMeta {
+    pub engine: String,        // "postgres"
+    pub host: String,          // Tailscale IP (external host)
+    pub internal_host: String, // <db> network alias on devpanel-internal
+    pub port: u16,             // Tailscale-bound host port (5432, 5433, ...)
+    pub db_name: String,
+    pub db_user: String,
+    pub db_password: String,   // URL-safe A-Za-z0-9_- only
+    pub ssl_mode: String,      // "disable"
+    pub max_connections: u32,
+    pub volume_name: String,   // dp-<project>-<db>-data
+    pub internal_uri: String,
+    pub external_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceMeta {
     pub project: String,
     pub service: String,
     #[serde(default = "default_kind")]
-    pub kind: String, // "app" | "database"
+    pub kind: String, // "app" | "postgres" | "database"
     pub image: String,
     pub container_name: String,
     #[serde(default)]
@@ -60,6 +76,9 @@ pub struct ServiceMeta {
     pub domains: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub domain_mode: String, // "" | "auto" | "custom" | "direct"
+    /// Connection metadata for managed database containers (e.g. Postgres 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_info: Option<DatabaseMeta>,
 }
 
 impl ServiceMeta {
@@ -148,6 +167,32 @@ pub struct ServiceSummary {
     pub domain: String,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_info: Option<DatabaseMeta>,
+}
+
+fn default_postgres_image() -> String {
+    "postgres:19-alpine".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreatePostgresRequest {
+    pub project: String,
+    pub name: String,
+    #[serde(default)]
+    pub db_name: String,
+    #[serde(default)]
+    pub db_user: String,
+    #[serde(default)]
+    pub db_password: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub max_connections: u32,
+    #[serde(default = "default_postgres_image")]
+    pub image: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

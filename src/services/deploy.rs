@@ -91,6 +91,12 @@ pub fn deploy_service(
     let mut meta = read_meta(&dir).ok_or_else(|| {
         format!("Service '{project}/{service}' not found (register it in DevPanel first).")
     })?;
+    if matches!(meta.kind.as_str(), "postgres" | "database" | "redis") {
+        return Err(format!(
+            "'{project}/{service}' is a stateful database container ({}) and cannot be Blue/Green swapped.",
+            meta.kind
+        ));
+    }
     let started = Instant::now();
 
     let new_image = req.image.trim();
