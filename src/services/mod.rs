@@ -7,9 +7,11 @@ mod stats;
 mod types;
 mod valkey;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub use deploy::{deploy_service, rollback_service};
 pub use postgres::create_postgres_database;
@@ -20,6 +22,43 @@ pub use types::{
     UpdateSettingsRequest, INTERNAL_NETWORK,
 };
 pub use valkey::create_valkey_database;
+
+/// Reads a Docker named volume's on-disk usage via `du -sb`, cached for 10 minutes
+/// so frequent polls never hammer the SSD.
+fn read_volume_disk_gb(volume_name: &str) -> f32 {
+    if volume_name.trim().is_empty()
+        || !volume_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return 0.0;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, f32)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((ts, val)) = map.get(volume_name) {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return *val;
+            }
+        }
+    }
+    let path = format!("/var/lib/docker/volumes/{volume_name}/_data");
+    let gb = std::process::Command::new("du")
+        .args(["-sb", &path])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .map(|bytes| (bytes as f64 / 1_073_741_824.0) as f32)
+        .unwrap_or(0.0);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(volume_name.to_string(), (Instant::now(), gb));
+    }
+    gb
+}
 
 use docker::{
     compose_status, container_status, ensure_network, inspect_container_env, run_compose,
@@ -60,6 +99,11 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                 } else {
                     raw_status
                 };
+                let disk_used_gb = meta
+                    .db_info
+                    .as_ref()
+                    .map(|d| read_volume_disk_gb(&d.volume_name))
+                    .unwrap_or(0.0);
                 let domains = meta.effective_domains();
                 out.push(ServiceSummary {
                     project: proj_name.clone(),
@@ -70,6 +114,8 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     image: meta.image,
                     cpu_limit: meta.cpu_limit,
                     ram_limit_mb: meta.ram_limit_mb,
+                    disk_limit_gb: meta.disk_limit_gb,
+                    disk_used_gb,
                     last_error: meta.last_error,
                     repo_full: meta.repo_full,
                     domain: domains.first().cloned().unwrap_or_default(),
@@ -91,6 +137,8 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     image: String::new(),
                     cpu_limit: 0.0,
                     ram_limit_mb: 0.0,
+                    disk_limit_gb: 0.0,
+                    disk_used_gb: 0.0,
                     last_error: String::new(),
                     repo_full: String::new(),
                     domain: String::new(),
@@ -153,6 +201,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             container_name: cname.clone(),
             cpu_limit: req.cpu_limit.max(0.0),
             ram_limit_mb: req.ram_limit_mb.max(0.0),
+            disk_limit_gb: req.disk_limit_gb.max(0.0),
             host_port: req.host_port,
             container_port: req.container_port,
             network: INTERNAL_NETWORK.to_string(),
@@ -211,6 +260,8 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             image: meta.image,
             cpu_limit: meta.cpu_limit,
             ram_limit_mb: meta.ram_limit_mb,
+            disk_limit_gb: meta.disk_limit_gb,
+            disk_used_gb: 0.0,
             last_error: String::new(),
             repo_full: meta.repo_full,
             domain: meta.domain,
@@ -271,6 +322,8 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         image: String::new(),
         cpu_limit: 0.0,
         ram_limit_mb: 0.0,
+        disk_limit_gb: 0.0,
+        disk_used_gb: 0.0,
         last_error: String::new(),
         repo_full: String::new(),
         domain: String::new(),
@@ -464,6 +517,9 @@ pub fn update_service_settings(
         meta.ram_limit_mb = ram.max(0.0);
         update_resources = true;
     }
+    if let Some(disk) = req.disk_limit_gb {
+        meta.disk_limit_gb = disk.max(0.0);
+    }
     if let Some(hp) = &req.health_path {
         let t = hp.trim();
         if !t.is_empty() {
@@ -502,6 +558,11 @@ pub fn update_service_settings(
         }
     }
 
+    let disk_used_gb = meta
+        .db_info
+        .as_ref()
+        .map(|d| read_volume_disk_gb(&d.volume_name))
+        .unwrap_or(0.0);
     let status = container_status(&meta.container_name);
     let domains = meta.effective_domains();
     Ok(ServiceSummary {
@@ -513,6 +574,8 @@ pub fn update_service_settings(
         image: meta.image,
         cpu_limit: meta.cpu_limit,
         ram_limit_mb: meta.ram_limit_mb,
+        disk_limit_gb: meta.disk_limit_gb,
+        disk_used_gb,
         last_error: meta.last_error,
         repo_full: meta.repo_full,
         domain: domains.first().cloned().unwrap_or_default(),
@@ -685,5 +748,10 @@ pub fn service_stats(
     let meta = read_meta(&dir)
         .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
     let key = format!("{project}/{service}");
-    Ok(stats::read_service_stats(&key, &meta.container_name))
+    let disk_used_gb = meta
+        .db_info
+        .as_ref()
+        .map(|d| read_volume_disk_gb(&d.volume_name))
+        .unwrap_or(0.0);
+    Ok(stats::read_service_stats(&key, &meta.container_name, disk_used_gb))
 }

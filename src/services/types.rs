@@ -52,6 +52,8 @@ pub struct ServiceMeta {
     #[serde(default)]
     pub ram_limit_mb: f32,
     #[serde(default)]
+    pub disk_limit_gb: f32,
+    #[serde(default)]
     pub host_port: u16,
     #[serde(default)]
     pub container_port: u16,
@@ -166,6 +168,10 @@ pub struct ServiceSummary {
     #[serde(default)]
     pub ram_limit_mb: f32,
     #[serde(default)]
+    pub disk_limit_gb: f32,
+    #[serde(default)]
+    pub disk_used_gb: f32,
+    #[serde(default)]
     pub last_error: String,
     #[serde(default)]
     pub repo_full: String,
@@ -195,6 +201,8 @@ pub struct CreateValkeyRequest {
     pub cpu_limit: f32,
     #[serde(default)]
     pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub disk_limit_gb: f32,
     #[serde(default = "default_maxmemory_policy")]
     pub maxmemory_policy: String,
     #[serde(default = "default_valkey_image")]
@@ -220,6 +228,8 @@ pub struct CreatePostgresRequest {
     #[serde(default)]
     pub ram_limit_mb: f32,
     #[serde(default)]
+    pub disk_limit_gb: f32,
+    #[serde(default)]
     pub max_connections: u32,
     #[serde(default = "default_postgres_image")]
     pub image: String,
@@ -238,6 +248,8 @@ pub struct CreateServiceRequest {
     pub cpu_limit: f32,
     #[serde(default)]
     pub ram_limit_mb: f32,
+    #[serde(default)]
+    pub disk_limit_gb: f32,
     #[serde(default)]
     pub host_port: u16,
     #[serde(default)]
@@ -270,6 +282,8 @@ pub struct UpdateSettingsRequest {
     pub cpu_limit: Option<f32>,
     #[serde(default)]
     pub ram_limit_mb: Option<f32>,
+    #[serde(default)]
+    pub disk_limit_gb: Option<f32>,
     #[serde(default)]
     pub health_path: Option<String>,
     #[serde(default)]

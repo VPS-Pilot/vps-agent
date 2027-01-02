@@ -180,6 +180,11 @@ pub fn create_postgres_database(
     } else {
         1024.0
     };
+    let disk_limit_gb = if req.disk_limit_gb > 0.0 {
+        req.disk_limit_gb
+    } else {
+        20.0
+    };
     let max_connections = if req.max_connections >= 10 {
         req.max_connections
     } else {
@@ -296,6 +301,7 @@ pub fn create_postgres_database(
         container_name: cname.clone(),
         cpu_limit,
         ram_limit_mb,
+        disk_limit_gb,
         host_port,
         container_port: 5432,
         network: INTERNAL_NETWORK.to_string(),
@@ -328,6 +334,8 @@ pub fn create_postgres_database(
         image,
         cpu_limit,
         ram_limit_mb,
+        disk_limit_gb,
+        disk_used_gb: 0.0,
         last_error: String::new(),
         repo_full: String::new(),
         domain: String::new(),

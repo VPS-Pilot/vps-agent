@@ -21,6 +21,7 @@ pub struct ServiceStatSample {
 pub struct ServiceStatsResponse {
     pub running: bool,
     pub container_id: String,
+    pub disk_used_gb: f32,
     pub current: Option<ServiceStatSample>,
     pub history: Vec<ServiceStatSample>,
 }
@@ -120,7 +121,7 @@ fn read_net_bytes(pid: u64) -> Option<(u64, u64)> {
 
 /// Lightweight per-service live metrics using cgroup v2 + `/proc/<pid>/net/dev`.
 /// Spawns zero subprocesses on steady polls.
-pub fn read_service_stats(key: &str, container_name: &str) -> ServiceStatsResponse {
+pub fn read_service_stats(key: &str, container_name: &str, disk_used_gb: f32) -> ServiceStatsResponse {
     let ts_ms = now_ms();
     let ts_sec = ts_ms / 1000;
 
@@ -147,6 +148,7 @@ pub fn read_service_stats(key: &str, container_name: &str) -> ServiceStatsRespon
             return ServiceStatsResponse {
                 running: false,
                 container_id: String::new(),
+                disk_used_gb,
                 current: None,
                 history,
             };
@@ -230,6 +232,7 @@ pub fn read_service_stats(key: &str, container_name: &str) -> ServiceStatsRespon
     ServiceStatsResponse {
         running: true,
         container_id: entry.container_id.clone(),
+        disk_used_gb,
         current: Some(sample),
         history: entry.history.iter().cloned().collect(),
     }
