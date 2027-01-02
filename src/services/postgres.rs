@@ -262,6 +262,14 @@ pub fn create_postgres_database(
         &shared_buf_arg,
         "-c",
         &eff_cache_arg,
+        "-c",
+        "tcp_keepalives_idle=60",
+        "-c",
+        "tcp_keepalives_interval=15",
+        "-c",
+        "tcp_keepalives_count=4",
+        "-c",
+        "idle_in_transaction_session_timeout=60000",
     ];
 
     if let Err(err) = run_docker_with_timeout(&args, Duration::from_secs(120)) {
