@@ -5,6 +5,7 @@ mod ingress;
 mod postgres;
 mod stats;
 mod types;
+mod valkey;
 
 use std::fs;
 use std::path::Path;
@@ -14,9 +15,11 @@ pub use deploy::{deploy_service, rollback_service};
 pub use postgres::create_postgres_database;
 pub use stats::ServiceStatsResponse;
 pub use types::{
-    CreatePostgresRequest, CreateServiceRequest, DeployRequest, DeploymentRecord, ServiceMeta,
-    ServiceSummary, SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest, INTERNAL_NETWORK,
+    CreatePostgresRequest, CreateServiceRequest, CreateValkeyRequest, DeployRequest,
+    DeploymentRecord, ServiceMeta, ServiceSummary, SetDomainRequest, SyncEnvRequest,
+    UpdateSettingsRequest, INTERNAL_NETWORK,
 };
+pub use valkey::create_valkey_database;
 
 use docker::{
     compose_status, container_status, ensure_network, inspect_container_env, run_compose,
@@ -49,7 +52,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
 
             if let Some(meta) = read_meta(&svc_path) {
                 let raw_status = container_status(&meta.container_name);
-                let is_db = matches!(meta.kind.as_str(), "postgres" | "database" | "redis");
+                let is_db = matches!(meta.kind.as_str(), "postgres" | "valkey" | "database" | "redis");
                 let status = if !meta.last_error.is_empty() && raw_status != "running" {
                     "failed".to_string()
                 } else if raw_status == "stopped" && meta.active_slot.is_empty() && !is_db {

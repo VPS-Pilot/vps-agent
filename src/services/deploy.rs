@@ -91,7 +91,7 @@ pub fn deploy_service(
     let mut meta = read_meta(&dir).ok_or_else(|| {
         format!("Service '{project}/{service}' not found (register it in DevPanel first).")
     })?;
-    if matches!(meta.kind.as_str(), "postgres" | "database" | "redis") {
+    if matches!(meta.kind.as_str(), "postgres" | "valkey" | "database" | "redis") {
         return Err(format!(
             "'{project}/{service}' is a stateful database container ({}) and cannot be Blue/Green swapped.",
             meta.kind
@@ -269,6 +269,25 @@ pub fn deploy_service(
         "",
     );
     write_meta(&dir, &meta)?;
+
+    // Give the healthy new slot the stable internal DNS alias `<service>` so other
+    // containers (e.g. `liveservice` -> `backend:50052`) keep working across every
+    // Blue/Green swap without the standby intercepting traffic during startup.
+    let _ = run_docker_with_timeout(
+        &["network", "disconnect", &meta.network, &standby_container],
+        Duration::from_secs(15),
+    );
+    let _ = run_docker_with_timeout(
+        &[
+            "network",
+            "connect",
+            "--alias",
+            &meta.service,
+            &meta.network,
+            &standby_container,
+        ],
+        Duration::from_secs(15),
+    );
 
     // Always attach the healthy new slot to `proxy` so domain changes never need a restart.
     if ensure_network(super::ingress::PROXY_NETWORK).is_ok() {

@@ -16,11 +16,11 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::auth::is_authorized;
 use crate::config::{default_config_path, load_config};
 use crate::services::{
-    clear_service_domain, create_postgres_database, create_service, delete_service, deploy_service,
-    list_deployments, list_service_env_keys, list_services, rollback_service, service_logs,
-    service_stats, set_service_domain, start_service, stop_service, sync_service_env,
-    update_service_settings, CreatePostgresRequest, CreateServiceRequest, DeployRequest,
-    SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest,
+    clear_service_domain, create_postgres_database, create_service, create_valkey_database,
+    delete_service, deploy_service, list_deployments, list_service_env_keys, list_services,
+    rollback_service, service_logs, service_stats, set_service_domain, start_service, stop_service,
+    sync_service_env, update_service_settings, CreatePostgresRequest, CreateServiceRequest,
+    CreateValkeyRequest, DeployRequest, SetDomainRequest, SyncEnvRequest, UpdateSettingsRequest,
 };
 use crate::system::{collect_system_info, read_uptime_secs};
 
@@ -181,6 +181,52 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
                 }
             };
             match create_postgres_database(&cfg.apps_dir, &cfg.bind_addr, &payload) {
+                Ok(summary) => respond_json(request, 201, &summary),
+                Err(err) => respond_json(request, 400, &json!({ "error": err })),
+            }
+        }
+        (Method::Post, ["databases", "valkey"]) => {
+            const MAX_BODY_BYTES: usize = 64 * 1024;
+            let mut buf = Vec::new();
+            if let Err(err) = request
+                .as_reader()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                respond_json(request, 400, &json!({ "error": format!("Bad body: {err}") }));
+                return;
+            }
+            if buf.len() > MAX_BODY_BYTES {
+                respond_json(
+                    request,
+                    413,
+                    &json!({ "error": "Payload too large (max 64 KB)" }),
+                );
+                return;
+            }
+            let body = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid UTF-8 body: {err}") }),
+                    );
+                    return;
+                }
+            };
+            let payload: CreateValkeyRequest = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": format!("Invalid JSON: {err}") }),
+                    );
+                    return;
+                }
+            };
+            match create_valkey_database(&cfg.apps_dir, &cfg.bind_addr, &payload) {
                 Ok(summary) => respond_json(request, 201, &summary),
                 Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }

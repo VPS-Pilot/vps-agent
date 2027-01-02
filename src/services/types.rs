@@ -19,15 +19,21 @@ pub struct DeploymentRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseMeta {
-    pub engine: String,        // "postgres"
+    pub engine: String,        // "postgres" | "valkey"
     pub host: String,          // Tailscale IP (external host)
     pub internal_host: String, // <db> network alias on devpanel-internal
-    pub port: u16,             // Tailscale-bound host port (5432, 5433, ...)
+    pub port: u16,             // Tailscale-bound host port (5432, 6379, ...)
+    #[serde(default)]
     pub db_name: String,
     pub db_user: String,
     pub db_password: String,   // URL-safe A-Za-z0-9_- only
-    pub ssl_mode: String,      // "disable"
+    pub ssl_mode: String,      // "disable" | "Off"
+    #[serde(default)]
     pub max_connections: u32,
+    #[serde(default)]
+    pub max_memory_mb: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub maxmemory_policy: String,
     pub volume_name: String,   // dp-<project>-<db>-data
     pub internal_uri: String,
     pub external_uri: String,
@@ -169,6 +175,30 @@ pub struct ServiceSummary {
     pub domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_info: Option<DatabaseMeta>,
+}
+
+fn default_valkey_image() -> String {
+    "valkey/valkey:9-alpine".to_string()
+}
+
+fn default_maxmemory_policy() -> String {
+    "allkeys-lru".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateValkeyRequest {
+    pub project: String,
+    pub name: String,
+    #[serde(default)]
+    pub db_password: String,
+    #[serde(default)]
+    pub cpu_limit: f32,
+    #[serde(default)]
+    pub ram_limit_mb: f32,
+    #[serde(default = "default_maxmemory_policy")]
+    pub maxmemory_policy: String,
+    #[serde(default = "default_valkey_image")]
+    pub image: String,
 }
 
 fn default_postgres_image() -> String {

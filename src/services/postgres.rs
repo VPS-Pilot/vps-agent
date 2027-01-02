@@ -14,7 +14,7 @@ const URL_SAFE_CHARSET: &[u8] =
 
 /// Generates a URL-safe password (`A-Za-z0-9_-` only) so copied `postgresql://` URIs
 /// never break URL parsing in `pgx`, `sqlx`, or pgAdmin.
-fn generate_url_safe_password(len: usize) -> String {
+pub(super) fn generate_url_safe_password(len: usize) -> String {
     let mut bytes = vec![0u8; len];
     #[cfg(unix)]
     {
@@ -40,7 +40,7 @@ fn generate_url_safe_password(len: usize) -> String {
         .collect()
 }
 
-fn is_url_safe_password(s: &str) -> bool {
+pub(super) fn is_url_safe_password(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -57,7 +57,7 @@ fn is_valid_pg_ident(s: &str) -> bool {
     s.len() <= 63 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn extract_bind_ip(bind_addr: &str) -> String {
+pub(super) fn extract_bind_ip(bind_addr: &str) -> String {
     bind_addr
         .trim()
         .parse::<SocketAddr>()
@@ -281,6 +281,8 @@ pub fn create_postgres_database(
         db_password,
         ssl_mode: "disable".to_string(),
         max_connections,
+        max_memory_mb: 0,
+        maxmemory_policy: String::new(),
         volume_name,
         internal_uri,
         external_uri,
