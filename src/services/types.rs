@@ -167,11 +167,16 @@ pub struct UpdateSettingsRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SetDomainRequest {
+    #[serde(default)]
     pub domain: String,
     #[serde(default)]
     pub port: u16,
-    #[serde(default)]
+    #[serde(default, alias = "acme_email")]
     pub email: String,
     #[serde(default)]
-    pub mode: String, // "direct"
+    pub mode: String, // "auto" | "custom" | "direct"
+    #[serde(default)]
+    pub suffix: String, // "sslip.io" (default) | "nip.io"
+    #[serde(default)]
+    pub public_ip: String, // optional override; auto-detected on VPS if empty
 }

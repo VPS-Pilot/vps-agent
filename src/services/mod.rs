@@ -17,8 +17,8 @@ pub use types::{
 };
 
 use docker::{
-    compose_status, container_status, inspect_container_env, run_compose, run_compose_with_timeout,
-    run_docker_with_timeout, run_managed_container,
+    compose_status, container_status, ensure_network, inspect_container_env, run_compose,
+    run_compose_with_timeout, run_docker_with_timeout, run_managed_container,
 };
 use fs_util::{container_name, read_meta, stack_dir, write_meta, write_private_file};
 use types::default_health_path;
@@ -323,6 +323,7 @@ pub fn delete_service(apps_dir: &str, project: &str, service: &str) -> Result<St
     if let Some(meta) = read_meta(&dir) {
         let _ = run_docker_with_timeout(&["rm", "-f", &meta.container_name], Duration::from_secs(30));
     }
+    let _ = ingress::remove_dynamic_route(project, service);
     let compose_file = dir.join("docker-compose.yml");
     if compose_file.is_file() {
         let _ = run_compose(&compose_file, &["down", "--remove-orphans"]);
@@ -495,95 +496,120 @@ pub fn update_service_settings(
     })
 }
 
-/// Lazily enables Direct Traefik + free Let's Encrypt HTTPS for a service.
+/// Lazily enables Traefik dynamic-file HTTPS for a service (zero container restart!).
+/// Supports:
+/// - `mode == "auto"`: zero-DNS `<service>-<project>.<dashed-ip>.sslip.io` (or `.nip.io` fallback).
+/// - `mode == "custom"` (or legacy `"direct"`): pre-flight DNS check against VPS public IPv4.
 pub fn set_service_domain(
     apps_dir: &str,
     project: &str,
     service: &str,
     req: &SetDomainRequest,
-) -> Result<ServiceSummary, String> {
-    let domain = req
-        .domain
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_lowercase();
-    if domain.is_empty() || !domain.contains('.') || domain.contains(' ') {
-        return Err(format!("Invalid domain '{domain}'"));
-    }
-
-    ingress::ensure_traefik(&req.email, &domain)?;
-
+) -> Result<serde_json::Value, String> {
     let dir = stack_dir(apps_dir, project, service)?;
     let mut meta = read_meta(&dir)
         .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
 
-    meta.domain = domain;
-    meta.domain_mode = if req.mode.trim().is_empty() {
-        "direct".to_string()
+    let raw_mode = req.mode.trim().to_lowercase();
+    let mode = if raw_mode.is_empty() {
+        if req.domain.trim().is_empty() {
+            "auto"
+        } else {
+            "custom"
+        }
+    } else if raw_mode == "direct" {
+        "custom"
     } else {
-        req.mode.trim().to_string()
+        raw_mode.as_str()
     };
-    if req.port > 0 {
-        meta.container_port = req.port;
+
+    let target_port = if req.port > 0 {
+        req.port
+    } else if meta.container_port > 0 {
+        meta.container_port
+    } else {
+        8080
+    };
+
+    let public_ip = if !req.public_ip.trim().is_empty() {
+        Some(req.public_ip.trim().to_string())
+    } else {
+        ingress::detect_public_ipv4()
+    };
+
+    let domain = if mode == "auto" {
+        let candidate = ingress::normalize_domain(&req.domain);
+        if !candidate.is_empty() {
+            ingress::validate_domain(&candidate)?;
+            candidate
+        } else {
+            let ip = public_ip.as_deref().ok_or_else(|| {
+                "Could not detect VPS public IPv4 automatically. Pass `public_ip` or configure it in DevPanel.".to_string()
+            })?;
+            ingress::build_auto_domain(project, service, ip, &req.suffix)?
+        }
+    } else {
+        let custom = ingress::normalize_domain(&req.domain);
+        ingress::validate_domain(&custom)?;
+        if let Some(ip) = public_ip.as_deref() {
+            ingress::verify_domain_dns(&custom, ip)?;
+        }
+        custom
+    };
+
+    ingress::ensure_traefik(&req.email, &domain)?;
+
+    // Attach active container to `proxy` network without restarting it.
+    let _ = ensure_network(ingress::PROXY_NETWORK);
+    if container_status(&meta.container_name) == "running" {
+        let _ = run_docker_with_timeout(
+            &["network", "connect", ingress::PROXY_NETWORK, &meta.container_name],
+            Duration::from_secs(15),
+        );
     }
+
+    // Atomically write /opt/infra/dynamic/<project>-<service>.yml (Traefik hot-reloads in <10ms).
+    ingress::write_dynamic_route(project, service, &domain, &meta.container_name, target_port)?;
+
+    meta.domain = domain.clone();
+    meta.domain_mode = mode.to_string();
+    meta.container_port = target_port;
     write_meta(&dir, &meta)?;
 
-    if container_status(&meta.container_name) == "running" {
-        let env_vars = inspect_container_env(&meta.container_name).unwrap_or_default();
-        run_managed_container(&meta, &env_vars)?;
-    }
-
-    let status = container_status(&meta.container_name);
-    Ok(ServiceSummary {
-        project: meta.project,
-        service: meta.service,
-        compose_path: dir.join("meta.json").display().to_string(),
-        status,
-        kind: meta.kind,
-        image: meta.image,
-        cpu_limit: meta.cpu_limit,
-        ram_limit_mb: meta.ram_limit_mb,
-        last_error: meta.last_error,
-        repo_full: meta.repo_full,
-        domain: meta.domain,
-    })
+    let url = format!("https://{domain}");
+    Ok(serde_json::json!({
+        "ok": true,
+        "domain": domain,
+        "url": url,
+        "mode": mode,
+        "port": target_port,
+        "status": container_status(&meta.container_name),
+    }))
 }
 
-/// Removes public HTTPS routing for a service, making it private-only again.
+/// Deletes `/opt/infra/dynamic/<project>-<service>.yml` and clears `domain` in `meta.json`.
+/// Instantly returns the service to internal-only without restarting its container.
 pub fn clear_service_domain(
     apps_dir: &str,
     project: &str,
     service: &str,
-) -> Result<ServiceSummary, String> {
+) -> Result<serde_json::Value, String> {
     let dir = stack_dir(apps_dir, project, service)?;
     let mut meta = read_meta(&dir)
         .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
+
+    ingress::remove_dynamic_route(project, service)?;
 
     meta.domain.clear();
     meta.domain_mode.clear();
     write_meta(&dir, &meta)?;
 
-    if container_status(&meta.container_name) == "running" {
-        let env_vars = inspect_container_env(&meta.container_name).unwrap_or_default();
-        run_managed_container(&meta, &env_vars)?;
-    }
-
-    let status = container_status(&meta.container_name);
-    Ok(ServiceSummary {
-        project: meta.project,
-        service: meta.service,
-        compose_path: dir.join("meta.json").display().to_string(),
-        status,
-        kind: meta.kind,
-        image: meta.image,
-        cpu_limit: meta.cpu_limit,
-        ram_limit_mb: meta.ram_limit_mb,
-        last_error: meta.last_error,
-        repo_full: meta.repo_full,
-        domain: meta.domain,
-    })
+    Ok(serde_json::json!({
+        "ok": true,
+        "domain": "",
+        "url": "",
+        "status": container_status(&meta.container_name),
+    }))
 }
 
 /// Returns lightweight cgroup v2 + `/proc/<pid>/net/dev` metrics + ring buffer history.
