@@ -286,32 +286,48 @@ pub fn ensure_traefik(email: &str, domain: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically writes `/opt/infra/dynamic/<project>-<service>.yml` so Traefik hot-reloads
-/// in <10ms with zero container restarts and zero dropped Blue/Green requests.
+/// Atomically writes `/opt/infra/dynamic/<project>-<service>.yml` with one router per domain
+/// (all sharing the same upstream service) so Traefik issues independent Let's Encrypt certs
+/// per domain and hot-reloads in <10ms with zero container restarts.
 pub fn write_dynamic_route(
     project: &str,
     service: &str,
-    domain: &str,
+    domains: &[String],
     upstream_container: &str,
     port: u16,
 ) -> Result<PathBuf, String> {
+    if domains.is_empty() {
+        remove_dynamic_route(project, service)?;
+        return Ok(dynamic_route_path(project, service));
+    }
     ensure_infra_dirs()?;
-    let route_name = router_name(project, service);
+    let svc_name = router_name(project, service);
     let target_port = if port > 0 { port } else { 8080 };
     let target_path = dynamic_route_path(project, service);
     let tmp_path = target_path.with_extension("yml.tmp");
 
-    let yaml = format!(
-        "http:\n  \
-           routers:\n    \
-             {route_name}:\n      \
+    let mut routers_yaml = String::new();
+    for (idx, domain) in domains.iter().enumerate() {
+        let rname = if idx == 0 {
+            svc_name.clone()
+        } else {
+            format!("{svc_name}-{idx}")
+        };
+        routers_yaml.push_str(&format!(
+            "    {rname}:\n      \
                rule: \"Host(`{domain}`)\"\n      \
                entryPoints: [\"websecure\"]\n      \
-               service: {route_name}\n      \
+               service: {svc_name}\n      \
                tls:\n        \
-                 certResolver: le\n  \
+                 certResolver: le\n"
+        ));
+    }
+
+    let yaml = format!(
+        "http:\n  \
+           routers:\n{routers_yaml}  \
            services:\n    \
-             {route_name}:\n      \
+             {svc_name}:\n      \
                loadBalancer:\n        \
                  servers:\n          \
                    - url: \"http://{upstream_container}:{target_port}\"\n"

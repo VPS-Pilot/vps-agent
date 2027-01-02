@@ -87,7 +87,8 @@ pub fn run_managed_container(meta: &ServiceMeta, env_vars: &[String]) -> Result<
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     run_docker_with_timeout(&arg_refs, Duration::from_secs(180))?;
 
-    if !meta.domain.trim().is_empty() {
+    let domains = meta.effective_domains();
+    if !domains.is_empty() {
         let _ = ensure_network(super::ingress::PROXY_NETWORK);
         let _ = run_docker_with_timeout(
             &["network", "connect", super::ingress::PROXY_NETWORK, &meta.container_name],
@@ -96,7 +97,7 @@ pub fn run_managed_container(meta: &ServiceMeta, env_vars: &[String]) -> Result<
         let _ = super::ingress::write_dynamic_route(
             &meta.project,
             &meta.service,
-            meta.domain.trim(),
+            &domains,
             &meta.container_name,
             meta.container_port,
         );

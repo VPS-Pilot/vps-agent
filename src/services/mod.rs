@@ -54,6 +54,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                 } else {
                     raw_status
                 };
+                let domains = meta.effective_domains();
                 out.push(ServiceSummary {
                     project: proj_name.clone(),
                     service: svc_name,
@@ -65,7 +66,8 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     ram_limit_mb: meta.ram_limit_mb,
                     last_error: meta.last_error,
                     repo_full: meta.repo_full,
-                    domain: meta.domain,
+                    domain: domains.first().cloned().unwrap_or_default(),
+                    domains,
                 });
                 continue;
             }
@@ -85,6 +87,7 @@ pub fn list_services(apps_dir: &str) -> Result<Vec<ServiceSummary>, String> {
                     last_error: String::new(),
                     repo_full: String::new(),
                     domain: String::new(),
+                    domains: Vec::new(),
                 });
             }
         }
@@ -156,9 +159,14 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
                 merged_env.clone()
             },
             deployments: Vec::new(),
-            domain: normalized_domain,
+            domain: normalized_domain.clone(),
+            domains: if has_domain {
+                vec![normalized_domain]
+            } else {
+                Vec::new()
+            },
             domain_mode: if has_domain {
-                "direct".to_string()
+                "custom".to_string()
             } else {
                 String::new()
             },
@@ -197,6 +205,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
             last_error: String::new(),
             repo_full: meta.repo_full,
             domain: meta.domain,
+            domains: meta.domains,
         });
     }
 
@@ -255,6 +264,7 @@ pub fn create_service(apps_dir: &str, req: &CreateServiceRequest) -> Result<Serv
         last_error: String::new(),
         repo_full: String::new(),
         domain: String::new(),
+        domains: Vec::new(),
     })
 }
 
@@ -481,6 +491,7 @@ pub fn update_service_settings(
     }
 
     let status = container_status(&meta.container_name);
+    let domains = meta.effective_domains();
     Ok(ServiceSummary {
         project: meta.project,
         service: meta.service,
@@ -492,7 +503,8 @@ pub fn update_service_settings(
         ram_limit_mb: meta.ram_limit_mb,
         last_error: meta.last_error,
         repo_full: meta.repo_full,
-        domain: meta.domain,
+        domain: domains.first().cloned().unwrap_or_default(),
+        domains,
     })
 }
 
@@ -568,10 +580,14 @@ pub fn set_service_domain(
         );
     }
 
-    // Atomically write /opt/infra/dynamic/<project>-<service>.yml (Traefik hot-reloads in <10ms).
-    ingress::write_dynamic_route(project, service, &domain, &meta.container_name, target_port)?;
+    // Add domain (idempotently) to this service's domain list and write dynamic route file.
+    let mut domains = meta.effective_domains();
+    if !domains.contains(&domain) {
+        domains.push(domain.clone());
+    }
+    ingress::write_dynamic_route(project, service, &domains, &meta.container_name, target_port)?;
 
-    meta.domain = domain.clone();
+    meta.set_domains(domains.clone());
     meta.domain_mode = mode.to_string();
     meta.container_port = target_port;
     write_meta(&dir, &meta)?;
@@ -579,7 +595,9 @@ pub fn set_service_domain(
     let url = format!("https://{domain}");
     Ok(serde_json::json!({
         "ok": true,
-        "domain": domain,
+        "domain": meta.domain,
+        "domains": domains,
+        "added": domain,
         "url": url,
         "mode": mode,
         "port": target_port,
@@ -587,27 +605,59 @@ pub fn set_service_domain(
     }))
 }
 
-/// Deletes `/opt/infra/dynamic/<project>-<service>.yml` and clears `domain` in `meta.json`.
-/// Instantly returns the service to internal-only without restarting its container.
+/// Removes a single domain (`?domain=...`) or all domains (if omitted) from a service.
+/// Atomically updates or deletes `/opt/infra/dynamic/<project>-<service>.yml` with zero restarts.
 pub fn clear_service_domain(
     apps_dir: &str,
     project: &str,
     service: &str,
+    target_domain: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let dir = stack_dir(apps_dir, project, service)?;
     let mut meta = read_meta(&dir)
         .ok_or_else(|| format!("Service '{project}/{service}' not found."))?;
 
-    ingress::remove_dynamic_route(project, service)?;
+    let remaining = if let Some(raw) = target_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = ingress::normalize_domain(raw);
+        let mut list = meta.effective_domains();
+        list.retain(|d| d != &needle);
+        list
+    } else {
+        Vec::new()
+    };
 
-    meta.domain.clear();
-    meta.domain_mode.clear();
+    if remaining.is_empty() {
+        ingress::remove_dynamic_route(project, service)?;
+        meta.domain_mode.clear();
+    } else {
+        let target_port = if meta.container_port > 0 {
+            meta.container_port
+        } else {
+            8080
+        };
+        ingress::write_dynamic_route(
+            project,
+            service,
+            &remaining,
+            &meta.container_name,
+            target_port,
+        )?;
+    }
+
+    meta.set_domains(remaining.clone());
     write_meta(&dir, &meta)?;
 
+    let primary = meta.domain.clone();
+    let url = if primary.is_empty() {
+        String::new()
+    } else {
+        format!("https://{primary}")
+    };
     Ok(serde_json::json!({
         "ok": true,
-        "domain": "",
-        "url": "",
+        "domain": primary,
+        "domains": remaining,
+        "url": url,
         "status": container_status(&meta.container_name),
     }))
 }

@@ -52,11 +52,49 @@ pub struct ServiceMeta {
     /// Capped last 15 deployment records (ts, commit, image, status, duration_ms, short error).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<DeploymentRecord>,
-    /// Optional public HTTPS domain (served by on-demand Traefik ingress).
+    /// Optional public HTTPS domains (served by on-demand Traefik dynamic file provider).
+    /// `domain` mirrors the primary (first) entry for backward compatibility.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub domain: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub domain_mode: String, // "" | "direct"
+    pub domain_mode: String, // "" | "auto" | "custom" | "direct"
+}
+
+impl ServiceMeta {
+    pub fn effective_domains(&self) -> Vec<String> {
+        if !self.domains.is_empty() {
+            let mut out: Vec<String> = Vec::new();
+            for d in &self.domains {
+                let t = d.trim().to_lowercase();
+                if !t.is_empty() && !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        let d = self.domain.trim().to_lowercase();
+        if d.is_empty() {
+            Vec::new()
+        } else {
+            vec![d]
+        }
+    }
+
+    pub fn set_domains(&mut self, list: Vec<String>) {
+        let mut clean: Vec<String> = Vec::new();
+        for d in list {
+            let t = d.trim().to_lowercase();
+            if !t.is_empty() && !clean.contains(&t) {
+                clean.push(t);
+            }
+        }
+        self.domain = clean.first().cloned().unwrap_or_default();
+        self.domains = clean;
+    }
 }
 
 pub fn default_health_path() -> String {
@@ -108,6 +146,8 @@ pub struct ServiceSummary {
     pub repo_full: String,
     #[serde(default)]
     pub domain: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -358,7 +358,8 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
             }
         }
         (Method::Delete, ["services", project, service, "domain"]) => {
-            match clear_service_domain(&cfg.apps_dir, project, service) {
+            let domain = parse_query_str(query, "domain");
+            match clear_service_domain(&cfg.apps_dir, project, service, domain.as_deref()) {
                 Ok(summary) => respond_json(request, 200, &summary),
                 Err(err) => respond_json(request, 400, &json!({ "error": err })),
             }
@@ -417,6 +418,17 @@ fn handle_request(mut request: Request, cfg: &crate::config::AgentConfig) {
 
 fn parse_query_usize(query: &str, key: &str) -> Option<usize> {
     parse_query_u64(query, key).map(|v| v as usize)
+}
+
+fn parse_query_str(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn parse_query_u64(query: &str, key: &str) -> Option<u64> {

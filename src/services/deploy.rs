@@ -273,11 +273,12 @@ pub fn deploy_service(
     }
 
     // Zero-downtime hot-reload: atomically switch Traefik's dynamic route file to the new slot.
-    if !meta.domain.trim().is_empty() {
+    let domains = meta.effective_domains();
+    if !domains.is_empty() {
         let _ = super::ingress::write_dynamic_route(
             &meta.project,
             &meta.service,
-            meta.domain.trim(),
+            &domains,
             &standby_container,
             meta.container_port,
         );
